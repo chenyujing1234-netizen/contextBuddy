@@ -419,7 +419,8 @@ def test_cache_data_people_roundtrip(tmp_path: Path) -> None:
     # 损坏文件返回空结构
     path.write_text("not json", encoding="utf-8")
     assert core.load_cache_data(path) == {
-        "people": [], "msg_people": {}, "msg_discarded": {}, "msg_exported": {}, "entries": {}
+        "people": [], "msg_people": {}, "msg_tags": {},
+        "msg_discarded": {}, "msg_exported": {}, "entries": {}
     }
 
 
@@ -553,3 +554,94 @@ def test_summarize_annotated() -> None:
     r2 = core.ClassifyResult(message=_msg("2026-07-23 20:00:00", "x"), reason="")
     text = core.summarize([r1, r2])
     assert "已标注人物 1 条" in text
+
+
+# ---------- 消息标记 ----------
+
+
+def test_normalize_tags() -> None:
+    # 只保留已知类型，输出顺序按 MESSAGE_TAGS 定义（与点击顺序无关）
+    assert core.normalize_tags(["加入计划", "有待确认的信息可以深挖"]) == [
+        "有待确认的信息可以深挖", "加入计划",
+    ]
+    # 去重、忽略未知类型与空白
+    assert core.normalize_tags(["加入计划", "加入计划", "未知标记", "  "]) == ["加入计划"]
+    assert core.normalize_tags(None) == []
+    assert core.normalize_tags([]) == []
+
+
+def test_chat_message_tags_default() -> None:
+    msg = _msg("2026-07-22 20:16:11", "内容A")
+    assert msg.tags == []
+    msg.tags = core.normalize_tags(["加入计划"])
+    assert msg.tags == ["加入计划"]
+
+
+def test_tags_suffix() -> None:
+    msg = _msg("2026-07-22 20:16:11", "内容A")
+    assert core.tags_suffix(msg) == ""  # 未打标无后缀
+    msg.tags = ["加入计划"]
+    assert core.tags_suffix(msg) == "（标记：加入计划）"
+    msg.tags = core.normalize_tags(["加入计划", "有待确认的信息可以深挖"])
+    assert core.tags_suffix(msg) == "（标记：有待确认的信息可以深挖、加入计划）"
+
+
+def test_strip_annotation_suffixes() -> None:
+    line = "[2026-07-22 20:16:11] 余井(wxid_demo): 内容A"
+    assert core.strip_annotation_suffixes(line) == line  # 无后缀原样返回
+    assert core.strip_annotation_suffixes(line + "（涉及人物：我、喜乐）") == line
+    assert core.strip_annotation_suffixes(line + "（标记：加入计划）") == line
+    # 两种后缀同时存在（人物在前、标记在后）也能还原
+    assert core.strip_annotation_suffixes(line + "（涉及人物：我）（标记：加入计划）") == line
+
+
+def test_cache_data_tags_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    msg = _msg("2026-07-22 20:16:11", "内容A")
+    key = core.message_key(msg)
+    core.save_cache(path, {}, msg_tags={key: ["加入计划"], "k2": []})
+    data = core.load_cache_data(path)
+    # 标记原样往返（未知类型被过滤，顺序按 MESSAGE_TAGS）
+    assert data["msg_tags"] == {key: ["加入计划"], "k2": []}
+    # 旧缓存文件（无 msg_tags 字段）：返回空 dict，不报错
+    path.write_text(json.dumps({"version": 2, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["msg_tags"] == {}
+
+
+def test_apply_writes_tags_suffix(tmp_path: Path) -> None:
+    person = tmp_path / "喜乐"
+    person.mkdir()
+    target = person / "微信聊天记录.txt"
+    # 旧文件里已有一条带“人物+标记”双后缀的行
+    old_annotated = "[2026-06-01 08:00:00] 余井(wxid_demo): 更早的一条（涉及人物：老妈）（标记：加入计划）"
+    target.write_text(old_annotated + "\n", encoding="utf-8")
+    cand = core.CandidateDir(path=person, rel_display="喜乐", depth=1)
+
+    m1 = _msg("2026-06-01 08:00:00", "更早的一条")  # 去后缀后与旧行相同 -> 跳过
+    m1.tags = core.normalize_tags(["有待确认的信息可以深挖"])  # 标记变了也不重复写入
+    m2 = _msg("2026-08-01 09:00:00", "新消息")
+    m2.people = ["喜乐"]
+    m2.tags = core.normalize_tags(["加入计划", "有待确认的信息可以深挖"])
+
+    reports = core.apply_writes(
+        [(cand, m) for m in (m1, m2)],
+        output_filename="微信聊天记录.txt", source_label="文件传输助手.txt",
+    )
+    rep = reports[0]
+    assert rep.written == 1 and rep.skipped_existing == 1
+    lines = target.read_text(encoding="utf-8").splitlines()
+    # 写入行：人物后缀在前、标记后缀在后
+    assert lines[-1] == (
+        "[2026-08-01 09:00:00] 余井(wxid_demo): 新消息"
+        "（涉及人物：喜乐）（标记：有待确认的信息可以深挖、加入计划）"
+    )
+
+
+def test_scan_existing_message_lines_tag_suffix(tmp_path: Path) -> None:
+    (tmp_path / "微信聊天记录.txt").write_text(
+        "[2026-08-01 09:00:00] 余井(wxid_demo): 新消息（标记：加入计划）\n",
+        encoding="utf-8",
+    )
+    lines = core.scan_existing_message_lines(tmp_path)
+    # 带标记后缀的行，其原始行同样视为已存在（导出去重）
+    assert "[2026-08-01 09:00:00] 余井(wxid_demo): 新消息" in lines

@@ -12,6 +12,9 @@
 消息行格式（由 ContextBuddy 结构化导出生成）：
     [2026-07-22 20:16:11] 余井(wxid_jzemtwvdyvml21): 消息内容
 消息内容中的真实换行在导出时已展平为字面量 ``\\n``，因此一条消息只占一行。
+
+除“涉及人物”标注外，用户还可以在详情窗口给消息打“标记”（有待确认的信息可以深挖 /
+加入计划），用于后续跟进；标记随消息一起持久化，并写入目标文件行尾。
 """
 
 from __future__ import annotations
@@ -72,6 +75,8 @@ _LLM_CONTENT_LIMIT = 600
 _LLM_DIR_LIMIT = 1000
 # 写入行末尾的人物标注后缀（读取目标文件时用于还原原始行做去重）
 _PEOPLE_SUFFIX_RE = re.compile(r"（涉及人物：[^）]*）$")
+# 写入行末尾的消息标记后缀（同样参与去重时的原始行还原）
+_TAG_SUFFIX_RE = re.compile(r"（标记：[^）]*）$")
 
 LLM_SYSTEM_PROMPT = """你是微信聊天记录归档助手。用户给你一个候选目录列表（相对路径）和一批编号的聊天消息。
 任务：为每条消息判断它最适合归档到哪个人的目录/哪个主题目录。
@@ -92,6 +97,7 @@ class ChatMessage:
     content: str
     line: str  # 原始消息行，写入目标文件时原样保留
     people: list[str] = field(default_factory=list)  # 用户标注的涉及人物（参与 LLM 判断与写入）
+    tags: list[str] = field(default_factory=list)  # 用户打的消息标记（有待确认/加入计划，参与写入）
 
 
 @dataclass
@@ -149,6 +155,18 @@ def ensure_self(people: list[str]) -> list[str]:
     if not names:
         return []
     return [SELF_PERSON] + [p for p in names if p != SELF_PERSON]
+
+
+# 消息标记类型：详情窗口里给消息打标，用于后续跟进（深挖/排期）
+TAG_DIG_DEEPER = "有待确认的信息可以深挖"
+TAG_ADD_PLAN = "加入计划"
+MESSAGE_TAGS = (TAG_DIG_DEEPER, TAG_ADD_PLAN)
+
+
+def normalize_tags(tags) -> list[str]:
+    """标记列表规整：只保留已知类型，按 MESSAGE_TAGS 定义顺序去重保序。"""
+    picked = {str(t).strip() for t in tags or [] if str(t).strip()}
+    return [t for t in MESSAGE_TAGS if t in picked]
 
 
 # 汉字（CJK 统一表意文字基本区，不含中文标点）
@@ -294,10 +312,11 @@ def normalize_people(people) -> list[str]:
 
 
 def load_cache_data(path: str | os.PathLike) -> dict:
-    """读取完整缓存 {"people","msg_people","msg_discarded","msg_exported","entries"}；缺失或损坏返回空结构。
+    """读取完整缓存 {"people","msg_people","msg_tags","msg_discarded","msg_exported","entries"}；缺失或损坏返回空结构。
 
     - people：用户在标注对话框里新增的列表外人物（跨会话保留）；
     - msg_people：message_key -> 人物标注，重启后恢复每条消息的标注；
+    - msg_tags：message_key -> 消息标记（有待确认/加入计划），重启后恢复每条消息的打标；
     - msg_discarded：message_key -> 废弃标记（True=手动废弃，False=保留系统/附件行）；
     - msg_exported：message_key -> 已导出日期（人物消息导出去重，避免重复保存）；
     - entries：分类结果缓存（含 people，供判断标注变化后是否需要重新分析）。
@@ -312,6 +331,7 @@ def load_cache_data(path: str | os.PathLike) -> dict:
     entries = data.get("entries")
     raw_people = data.get("people")
     msg_people = data.get("msg_people")
+    msg_tags = data.get("msg_tags")
     msg_discarded = data.get("msg_discarded")
     msg_exported = data.get("msg_exported")
     return {
@@ -319,6 +339,9 @@ def load_cache_data(path: str | os.PathLike) -> dict:
         "msg_people": {
             str(k): normalize_people(v) for k, v in msg_people.items()
         } if isinstance(msg_people, dict) else {},
+        "msg_tags": {
+            str(k): normalize_tags(v) for k, v in msg_tags.items()
+        } if isinstance(msg_tags, dict) else {},
         "msg_discarded": {
             str(k): bool(v) for k, v in msg_discarded.items()
         } if isinstance(msg_discarded, dict) else {},
@@ -340,6 +363,7 @@ def save_cache(
     *,
     people: list | None = None,
     msg_people: dict | None = None,
+    msg_tags: dict | None = None,
     msg_discarded: dict | None = None,
     msg_exported: dict | None = None,
 ) -> None:
@@ -349,6 +373,7 @@ def save_cache(
         "version": CACHE_VERSION,
         "people": normalize_people(people),
         "msg_people": {str(k): normalize_people(v) for k, v in (msg_people or {}).items()},
+        "msg_tags": {str(k): normalize_tags(v) for k, v in (msg_tags or {}).items()},
         "msg_discarded": {str(k): bool(v) for k, v in (msg_discarded or {}).items()},
         "msg_exported": {str(k): str(v) for k, v in (msg_exported or {}).items()},
         "entries": cache,
@@ -514,6 +539,23 @@ def people_suffix(msg: ChatMessage) -> str:
     return f"（涉及人物：{'、'.join(msg.people)}）" if msg.people else ""
 
 
+def tags_suffix(msg: ChatMessage) -> str:
+    """消息写入目标文件时的标记后缀（未打标为空字符串）。"""
+    return f"（标记：{'、'.join(msg.tags)}）" if msg.tags else ""
+
+
+def strip_annotation_suffixes(line: str) -> str:
+    """去掉行尾的“涉及人物/标记”标注后缀，还原原始消息行（写入去重时比较用）。
+
+    两种后缀可能同时存在（人物在前、标记在后），循环剥离到稳定为止。
+    """
+    while True:
+        stripped = _TAG_SUFFIX_RE.sub("", _PEOPLE_SUFFIX_RE.sub("", line))
+        if stripped == line:
+            return line
+        line = stripped
+
+
 def apply_writes(
     assignments: list[tuple[CandidateDir, ChatMessage]],
     *,
@@ -522,8 +564,9 @@ def apply_writes(
 ) -> list[WriteReport]:
     """把已确认的消息按目录分组写入目标 txt。
 
-    - 同一目录的消息按时间排序后追加，行尾附人物标注“（涉及人物：A、B）”；
-    - 目标文件中已存在的整行自动跳过（带人物标注的旧行，其原始行同样视为已存在，
+    - 同一目录的消息按时间排序后追加，行尾附人物标注“（涉及人物：A、B）”与
+      消息标记“（标记：加入计划）”；
+    - 目标文件中已存在的整行自动跳过（带标注的旧行，其原始行同样视为已存在，
       重复运行不会重复写入）；
     - 新建文件时先写入一行来源说明。
     """
@@ -546,9 +589,9 @@ def apply_writes(
                     for ln in handle:
                         line = ln.rstrip("\r\n")
                         existing.add(line)
-                        stem = _PEOPLE_SUFFIX_RE.sub("", line)
+                        stem = strip_annotation_suffixes(line)
                         if stem != line:
-                            existing.add(stem)  # 旧行带人物标注时，原始行也算已存在
+                            existing.add(stem)  # 旧行带标注时，原始行也算已存在
             new_lines: list[str] = []
             if not file_exists:
                 new_lines.append(f"# 微信聊天记录（来源：{source_label}，按时间排序，重复自动跳过）")
@@ -556,7 +599,7 @@ def apply_writes(
                 if msg.line in existing:
                     skipped += 1
                     continue
-                out_line = msg.line + people_suffix(msg)
+                out_line = msg.line + people_suffix(msg) + tags_suffix(msg)
                 existing.add(msg.line)
                 if out_line != msg.line:
                     existing.add(out_line)
@@ -573,7 +616,7 @@ def apply_writes(
 
 
 def scan_existing_message_lines(directory: str | os.PathLike) -> set[str]:
-    """扫描目录下的全部 txt 文件，收集出现过的整行（含去掉人物标注后缀的原始行）。
+    """扫描目录下的全部 txt 文件，收集出现过的整行（含去掉标注后缀的原始行）。
 
     用于人物消息导出前的去重：导出目录里之前保存的 txt 中已存在的消息，
     这次不再重复保存。目录不存在或个别文件读取失败（被占用等）时安静跳过。
@@ -588,9 +631,9 @@ def scan_existing_message_lines(directory: str | os.PathLike) -> set[str]:
                 for ln in handle:
                     line = ln.rstrip("\r\n")
                     lines.add(line)
-                    stem = _PEOPLE_SUFFIX_RE.sub("", line)
+                    stem = strip_annotation_suffixes(line)
                     if stem != line:
-                        lines.add(stem)  # 旧行带人物标注时，原始行也算已存在
+                        lines.add(stem)  # 旧行带标注时，原始行也算已存在
         except OSError:
             continue
     return lines

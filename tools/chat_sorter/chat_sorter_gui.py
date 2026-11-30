@@ -1,9 +1,9 @@
 """文件传输助手聊天分类工具——tkinter 界面。
 
 流程：选好源文件与素材根目录 -> 点“加载”先展示全部消息，双击行弹出内容详情
-并在窗口内标注“涉及人物”（从列表选择或新增）-> 点“分析”（LLM 把人物标注一并
-考虑，逐批推荐目录，只推荐不写盘）-> 在表格中查看/修改目标目录 -> 点“确认写入”
-把消息连同人物标注一起追加到各目录的 txt。
+并在窗口内标注“涉及人物”、打消息标记（有待确认的信息可以深挖/加入计划）-> 点“分析”
+（LLM 把人物标注一并考虑，逐批推荐目录，只推荐不写盘）-> 在表格中查看/修改目标目录
+-> 点“确认写入”把消息连同人物标注、消息标记一起追加到各目录的 txt。
 LLM 配置保存在脚本旁的 llm_config.json，下次启动自动加载。
 """
 
@@ -74,6 +74,7 @@ class ChatSorterApp(tk.Tk):
         self._cache: dict = {}  # 分类缓存 entries（加载时从磁盘读取）
         self._custom_people: list[str] = []  # 用户新增的列表外人物（持久化在缓存文件）
         self._msg_people: dict[str, list[str]] = {}  # message_key -> 人物标注（持久化，重启后恢复）
+        self._msg_tags: dict[str, list[str]] = {}  # message_key -> 消息标记（持久化，重启后恢复）
         self._msg_discarded: dict[str, bool] = {}  # message_key -> 废弃标记（持久化；False=保留系统/附件行）
         self._msg_exported: dict[str, str] = {}  # message_key -> 已导出日期（持久化，导出时去重）
         self._loaded_sig: tuple | None = None  # 已加载数据的 (源文件, 根目录, 深度)
@@ -178,13 +179,14 @@ class ChatSorterApp(tk.Tk):
         tree_frame = ttk.Frame(self)
         tree_frame.pack(fill="both", expand=True, padx=10, pady=4)
 
-        columns = ("idx", "time", "preview", "people", "dir", "reason")
+        columns = ("idx", "time", "preview", "people", "tags", "dir", "reason")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended")
         for col, text, width, anchor in (
             ("idx", "序号", 52, "e"),
             ("time", "时间", 132, "w"),
             ("preview", "内容预览", 380, "w"),
             ("people", "涉及人物（双击标注）", 140, "w"),
+            ("tags", "消息标记（双击打标）", 150, "w"),
             ("dir", "推荐目录（可修改）", 220, "w"),
             ("reason", "LLM 理由", 190, "w"),
         ):
@@ -289,15 +291,18 @@ class ChatSorterApp(tk.Tk):
         self._cache = cache_data["entries"]
         self._custom_people = cache_data["people"]
         self._msg_people = cache_data["msg_people"]
+        self._msg_tags = cache_data["msg_tags"]
         # 涉及人员固定包含“我”：历史标注一并补上（空标注保持为空）
         for key, people in self._msg_people.items():
             self._msg_people[key] = core.ensure_self(people)
         self._msg_discarded = cache_data["msg_discarded"]
         self._msg_exported = cache_data["msg_exported"]
-        for m in messages:  # 恢复上次标注的人物
+        for m in messages:  # 恢复上次标注的人物与消息标记
             key = core.message_key(m)
             if key in self._msg_people:
                 m.people = list(self._msg_people[key])
+            if key in self._msg_tags:
+                m.tags = list(self._msg_tags[key])
 
         self.candidates = candidates
         self.cand_by_display = {core.display_rel(c): c for c in candidates}
@@ -320,7 +325,7 @@ class ChatSorterApp(tk.Tk):
             + (f"（最近 {recent_days} 天外已过滤 {recent_dropped} 条）" if recent_dropped else "")
             + (f"（已过滤 {filtered} 条汉字不足 {MIN_CHINESE_CHARS} 个的行）" if filtered else "")
             + (f"，其中废弃 {discarded_cnt} 条" if discarded_cnt else "")
-            + "。双击行弹出内容详情并可修改“涉及人物”；右击行可标记/取消废弃；点“分 析”让 LLM 结合人物推荐目录。"
+            + "。双击行弹出内容详情，可修改“涉及人物”并打消息标记；右击行可标记/取消废弃；点“分 析”让 LLM 结合人物推荐目录。"
         )
         return True
 
@@ -355,13 +360,14 @@ class ChatSorterApp(tk.Tk):
             if len(preview) > 70:
                 preview = preview[:70] + "…"
             people_text = "、".join(msg.people)
+            tags_text = "、".join(msg.tags)
             if item["discarded"]:
                 reason = (
                     "系统/附件消息，已废弃"
                     if core.is_noise_content(msg.content) and not self._msg_discarded.get(core.message_key(msg))
                     else "手动标为废弃"
                 )
-                values = (i + 1, msg.time_str, preview, people_text, DISCARDED, reason)
+                values = (i + 1, msg.time_str, preview, people_text, tags_text, DISCARDED, reason)
                 tag = "noise"
             else:
                 hit = core.cache_lookup(self._cache, msg, self.cand_by_display)
@@ -371,24 +377,25 @@ class ChatSorterApp(tk.Tk):
                     item["target"] = hit.candidate
                     cached_hits += 1
                     values = (
-                        i + 1, msg.time_str, preview, people_text,
+                        i + 1, msg.time_str, preview, people_text, tags_text,
                         core.display_rel(hit.candidate) if hit.candidate else UNCLASSIFIED,
                         hit.reason,
                     )
                     tag = () if hit.candidate else "unmatched"
                 else:
-                    values = (i + 1, msg.time_str, preview, people_text, "未分析", "")
+                    values = (i + 1, msg.time_str, preview, people_text, tags_text, "未分析", "")
                     tag = "pending"
             self.tree.insert("", "end", iid=str(i), values=values, tags=(tag,))
         self._apply_hide_discarded()  # “隐藏废弃项”开关状态立即生效
         return cached_hits
 
     def _save_cache_file(self) -> None:
-        """把分类缓存、人物名单、人物标注、废弃标记与导出去重标记整体落盘（失败不打断界面）。"""
+        """把分类缓存、人物名单、人物标注、消息标记、废弃标记与导出去重标记整体落盘（失败不打断界面）。"""
         try:
             core.save_cache(
                 CACHE_PATH, self._cache,
                 people=self._custom_people, msg_people=self._msg_people,
+                msg_tags=self._msg_tags,
                 msg_discarded=self._msg_discarded, msg_exported=self._msg_exported,
             )
         except OSError:
@@ -454,8 +461,8 @@ class ChatSorterApp(tk.Tk):
             item["discarded"] = True
             item["target"] = None  # 废弃行不写入
             self._msg_discarded[key] = True
-            values[4] = DISCARDED
-            values[5] = "手动标为废弃"
+            values[5] = DISCARDED
+            values[6] = "手动标为废弃"
             self.tree.item(iid, values=values, tags=("noise",))
             if self.hide_discarded_var.get():
                 self.tree.detach(iid)  # “隐藏废弃项”打开时立即隐藏
@@ -469,13 +476,13 @@ class ChatSorterApp(tk.Tk):
             if item["result"] is not None:
                 res = item["result"]
                 item["target"] = res.candidate
-                values[4] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
-                values[5] = res.reason
+                values[5] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
+                values[6] = res.reason
                 tags = self._tag_for_result(res)
             else:
                 item["target"] = None
-                values[4] = "未分析"
-                values[5] = ""
+                values[5] = "未分析"
+                values[6] = ""
                 tags = "pending"
             self.tree.item(iid, values=values, tags=(tags,))
             if iid not in self.tree.get_children(""):
@@ -604,8 +611,8 @@ class ChatSorterApp(tk.Tk):
         item["result"] = res
         item["target"] = res.candidate
         values = list(self.tree.item(str(idx), "values"))
-        values[4] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
-        values[5] = res.reason
+        values[5] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
+        values[6] = res.reason
         self.tree.item(str(idx), values=values, tags=(self._tag_for_result(res),))
 
     def _on_batch_progress(self, done: int, total: int, failed: int, chunk) -> None:
@@ -634,8 +641,8 @@ class ChatSorterApp(tk.Tk):
                 and not core.is_noise_content(item["message"].content)
             ):
                 values = list(self.tree.item(str(i), "values"))
-                values[4] = UNCLASSIFIED
-                values[5] = "分析中止"
+                values[5] = UNCLASSIFIED
+                values[6] = "分析中止"
                 self.tree.item(str(i), values=values, tags=("unmatched",))
         self.status_var.set("分析失败，请检查路径与 API 配置后重试。")
         messagebox.showerror("分析失败", error)
@@ -660,18 +667,18 @@ class ChatSorterApp(tk.Tk):
         self.status_var.set(
             core.summarize(results)
             + (f"  另有废弃 {discarded_cnt} 条（不分析、不写入）。" if discarded_cnt else "")
-            + "  双击“推荐目录”单元格改目录；双击其他位置弹出内容详情，窗口内可修改“涉及人物”（改完再分析会把新人物考虑进去）。"
+            + "  双击“推荐目录”单元格改目录；双击其他位置弹出内容详情，窗口内可修改“涉及人物”并打消息标记（改完再分析会把新人物考虑进去）。"
         )
         self._refresh_confirm_label()
 
     def _on_tree_double_click(self, event) -> None:
-        """双击分发：#5“推荐目录”列行内改目录；其余任意位置弹出内容详情（窗口内可改人物）。"""
+        """双击分发：#6“推荐目录”列行内改目录；其余任意位置弹出内容详情（窗口内可改人物、打标记）。"""
         if self.tree.identify("region", event.x, event.y) != "cell":
             return
         row = self.tree.identify_row(event.y)
         if not row:
             return
-        if self.tree.identify_column(event.x) == "#5":
+        if self.tree.identify_column(event.x) == "#6":
             self._begin_dir_edit(row)
         else:
             self._show_detail(row)
@@ -838,6 +845,29 @@ class ChatSorterApp(tk.Tk):
             "（下次“分 析”会把这些人物考虑进去）"
         )
 
+    def _commit_tags(self, row: str, tags: list[str]) -> None:
+        """把消息标记应用到消息、持久化缓存与表格行（由详情窗口“保存并关闭”调用）。
+
+        取消全部标记时删掉持久化记录；标记随“确认写入”进入目标文件行尾。
+        """
+        item = self.assignments[int(row)]
+        msg = item["message"]
+        msg.tags = core.normalize_tags(tags)
+        key = core.message_key(msg)
+        if msg.tags:
+            self._msg_tags[key] = list(msg.tags)
+        else:
+            self._msg_tags.pop(key, None)
+        self._save_cache_file()
+        values = list(self.tree.item(row, "values"))
+        values[4] = "、".join(msg.tags)
+        self.tree.item(row, values=values)
+        self.status_var.set(
+            f"第 {int(row) + 1} 条消息已标注人物：{'、'.join(msg.people) or '无'}"
+            f"；消息标记：{'、'.join(msg.tags) or '无'}"
+            "（下次“分 析”会把这些人物考虑进去）"
+        )
+
     def _begin_dir_edit(self, row: str) -> None:
         if self._cancel_event is not None:
             self.status_var.set("分析进行中，请等本轮结束后再修改目录。")
@@ -846,7 +876,7 @@ class ChatSorterApp(tk.Tk):
             messagebox.showinfo("无候选目录", "尚未扫描到候选目录，请先点击“加 载”。")
             return
         self._end_dir_edit()  # 同一时间只保留一个编辑器
-        bbox = self.tree.bbox(row, column="#5")
+        bbox = self.tree.bbox(row, column="#6")
         if not bbox:
             return
         x, y, w, h = bbox
@@ -886,8 +916,8 @@ class ChatSorterApp(tk.Tk):
             self._set_row_discard(int(row), row, False)  # 改回普通目录 = 取消废弃
         item["target"] = target
         values = list(self.tree.item(row, "values"))
-        values[4] = core.display_rel(target) if target else UNCLASSIFIED
-        values[5] = "手动指定" if target else ""
+        values[5] = core.display_rel(target) if target else UNCLASSIFIED
+        values[6] = "手动指定" if target else ""
         self.tree.item(row, values=values)
         if target:
             self.tree.item(row, tags=())
@@ -919,8 +949,8 @@ class ChatSorterApp(tk.Tk):
                 self._set_row_discard(int(iid), iid, False)  # 改回普通目录 = 取消废弃
             item["target"] = target
             values = list(self.tree.item(iid, "values"))
-            values[4] = core.display_rel(target) if target else UNCLASSIFIED
-            values[5] = "手动指定" if target else ""
+            values[5] = core.display_rel(target) if target else UNCLASSIFIED
+            values[6] = "手动指定" if target else ""
             self.tree.item(iid, values=values)
             if target:
                 self.tree.item(iid, tags=())
@@ -1076,7 +1106,7 @@ class ChatSorterApp(tk.Tk):
         self._save_cache_file()
 
     def _show_detail(self, row: str) -> None:
-        """双击行：弹出该行内容文本（可选中复制），并可在窗口内修改“涉及人物”。"""
+        """双击行：弹出该行内容文本（可选中复制），并可在窗口内修改“涉及人物”、打消息标记。"""
         if not self.assignments:
             messagebox.showinfo("未加载数据", "请先点击“加 载”展示消息。")
             return
@@ -1085,15 +1115,17 @@ class ChatSorterApp(tk.Tk):
         reason = item["result"].reason if item["result"] else ""
         win = tk.Toplevel(self)
         win.title(f"消息详情 - {msg.time_str}")
-        win.geometry("860x640")
+        win.geometry("860x700")
         dir_text = (
             f"{DISCARDED}（已废弃：不分析、不写入）"
             if item["discarded"]
             else (core.display_rel(item["target"]) if item["target"] else UNCLASSIFIED)
         )
+        tags_text = "、".join(msg.tags) or "无"
         info = (
             f"时间: {msg.time_str}    发送者: {msg.sender_display} ({msg.sender_username})\n"
             f"当前目标目录: {dir_text}\n"
+            f"当前消息标记: {tags_text}\n"
             f"LLM 理由: {reason}"
         )
         ttk.Label(win, text=info, justify="left", padding=(12, 10, 12, 4)).pack(anchor="w")
@@ -1103,21 +1135,46 @@ class ChatSorterApp(tk.Tk):
         people_frame.pack(fill="x", padx=12)
         selected_names, _refill = self._build_people_selector(people_frame, msg)
 
-        btn_row = ttk.Frame(people_frame)
-        btn_row.pack(pady=(6, 0))
+        # 消息标记：固定类型点选（✓ 为已选），与人物标注一起保存、一起写入目标文件
+        tags_frame = ttk.LabelFrame(win, text="消息标记（点击切换，✓ 为已选）", padding=(8, 6))
+        tags_frame.pack(fill="x", padx=12, pady=(6, 0))
+        selected_tags: set[str] = set(msg.tags)
+
+        def rebuild_tag_buttons() -> None:
+            for child in tags_frame.winfo_children():
+                child.destroy()
+            for col, tag in enumerate(core.MESSAGE_TAGS):
+                mark = "✓ " if tag in selected_tags else ""
+                ttk.Button(
+                    tags_frame, text=f"{mark}{tag}",
+                    command=lambda t=tag: toggle_tag(t),
+                ).grid(row=0, column=col, sticky="w", padx=(0, 10))
+
+        def toggle_tag(tag: str) -> None:
+            if tag in selected_tags:
+                selected_tags.discard(tag)
+            else:
+                selected_tags.add(tag)
+            rebuild_tag_buttons()
+
+        rebuild_tag_buttons()
+
+        btn_row = ttk.Frame(win)
+        btn_row.pack(fill="x", padx=12, pady=(8, 0))
 
         def save() -> None:
             if self._cancel_event is not None:
-                self.status_var.set("分析进行中，请等本轮结束后再修改人物。")
+                self.status_var.set("分析进行中，请等本轮结束后再修改人物或标记。")
                 return
             self._commit_people(row, sorted(selected_names()))
+            self._commit_tags(row, sorted(selected_tags))
             win.destroy()
 
         save_btn = ttk.Button(btn_row, text="保存并关闭", command=save)
         save_btn.pack(side="left", padx=4)
         ttk.Button(btn_row, text="取 消", command=win.destroy).pack(side="left", padx=4)
         if self._cancel_event is not None:
-            save_btn.configure(state="disabled")  # 分析中禁止修改人物
+            save_btn.configure(state="disabled")  # 分析中禁止修改人物与标记
 
         text = scrolledtext.ScrolledText(win, wrap="word")
         text.pack(fill="both", expand=True, padx=12, pady=(6, 10))
