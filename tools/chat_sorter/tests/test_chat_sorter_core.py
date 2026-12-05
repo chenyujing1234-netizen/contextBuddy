@@ -7,6 +7,8 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import chat_sorter_core as core
@@ -199,6 +201,46 @@ def test_message_key_stable() -> None:
     assert core.message_key(a) == core.message_key(b)
     assert core.message_key(a) != core.message_key(c)
     assert core.message_key(a) != core.message_key(d)
+
+
+def test_update_message_content_keeps_stable_key_and_rebuilds_line() -> None:
+    msg = _msg("2026-07-22 20:16:11", "语音识别有错别字")
+    key = core.message_key(msg)
+    prefix = "[2026-07-22 20:16:11] 余井(wxid_demo): "
+
+    # 编辑框中的真实换行保存为字面量 \\n，一条消息仍只占一行
+    assert core.update_message_content(msg, "修正后的内容\n第二行") is True
+    assert msg.content == "修正后的内容\\n第二行"
+    assert msg.line == prefix + "修正后的内容\\n第二行"
+    assert msg.original_content == "语音识别有错别字"
+    assert core.message_key(msg) == key  # 人物/标记等关联不丢失
+
+    # 重复保存同一内容：无变化
+    assert core.update_message_content(msg, "修正后的内容\n第二行") is False
+    # 改回原文：内容和消息行恢复，稳定键仍不变
+    assert core.update_message_content(msg, "语音识别有错别字") is True
+    assert msg.content == "语音识别有错别字"
+    assert msg.line == prefix + "语音识别有错别字"
+    assert core.message_key(msg) == key
+
+
+def test_parse_chat_txt_records_original_content(tmp_path: Path) -> None:
+    path = tmp_path / "chat.txt"
+    path.write_text(
+        "[2026-07-22 20:16:11] 余井(wxid_demo): 原始内容\n",
+        encoding="utf-8",
+    )
+    msg = core.parse_chat_txt(path)[0]
+    assert msg.original_content == "原始内容"
+    core.update_message_content(msg, "修正内容")
+    assert msg.original_content == "原始内容"
+    assert core.message_key(msg) == core.message_key(
+        core.ChatMessage(
+            time_str="2026-07-22 20:16:11", sender_display="余井",
+            sender_username="wxid_demo", content="原始内容",
+            line="[2026-07-22 20:16:11] 余井(wxid_demo): 原始内容",
+        )
+    )
 
 
 def test_is_noise_content() -> None:
@@ -419,7 +461,10 @@ def test_cache_data_people_roundtrip(tmp_path: Path) -> None:
     # 损坏文件返回空结构
     path.write_text("not json", encoding="utf-8")
     assert core.load_cache_data(path) == {
-        "people": [], "msg_people": {}, "msg_tags": {},
+        "people": [], "custom_message_tags": [],
+        "msg_people": {}, "msg_tags": {}, "msg_content_edits": {},
+        "msg_viewpoints": {}, "msg_viewpoint_analyses": {},
+        "conversation_viewpoints": {},
         "msg_discarded": {}, "msg_exported": {}, "entries": {}
     }
 
@@ -570,6 +615,12 @@ def test_normalize_tags() -> None:
     assert core.normalize_tags([]) == []
 
 
+def test_normalize_tags_supports_custom_types() -> None:
+    assert core.normalize_custom_message_tags([" 待跟进 ", "加入计划", "待跟进", "非法、类别", ""]) == ["待跟进"]
+    assert core.normalize_tags(["待跟进", "加入计划"], ["待跟进"]) == ["加入计划", "待跟进"]
+    assert core.message_tag_types(["待跟进"]) == [*core.MESSAGE_TAGS, "待跟进"]
+
+
 def test_chat_message_tags_default() -> None:
     msg = _msg("2026-07-22 20:16:11", "内容A")
     assert msg.tags == []
@@ -606,6 +657,386 @@ def test_cache_data_tags_roundtrip(tmp_path: Path) -> None:
     # 旧缓存文件（无 msg_tags 字段）：返回空 dict，不报错
     path.write_text(json.dumps({"version": 2, "entries": {}}), encoding="utf-8")
     assert core.load_cache_data(path)["msg_tags"] == {}
+
+
+def test_cache_data_custom_message_tags_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    key = "message-key"
+    core.save_cache(
+        path, {}, custom_message_tags=["待跟进"],
+        msg_tags={key: ["加入计划", "待跟进"]},
+    )
+    data = core.load_cache_data(path)
+    assert data["custom_message_tags"] == ["待跟进"]
+    assert data["msg_tags"][key] == ["加入计划", "待跟进"]
+    path.write_text(json.dumps({"version": 2, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["custom_message_tags"] == []
+
+
+def test_cache_data_content_edits_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    msg = _msg("2026-07-22 20:16:11", "原始内容")
+    key = core.message_key(msg)
+    core.save_cache(path, {}, msg_content_edits={key: "修正后的内容\\n第二行"})
+    assert core.load_cache_data(path)["msg_content_edits"] == {key: "修正后的内容\\n第二行"}
+    # 旧缓存文件（无 msg_content_edits 字段）：返回空 dict，不报错
+    path.write_text(json.dumps({"version": 2, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["msg_content_edits"] == {}
+
+
+def test_viewpoint_key_changes_with_corrected_content() -> None:
+    msg = _msg("2026-07-22 20:16:11", "原始内容")
+    key = core.viewpoint_key(msg)
+    assert core.viewpoint_key(_msg("2026-07-22 20:16:11", "原始内容")) == key
+    core.update_message_content(msg, "修正后的内容")
+    assert core.viewpoint_key(msg) != key
+    assert core.message_key(msg) != core.message_key(_msg("2026-07-22 20:16:11", "修正后的内容"))
+
+
+def test_extract_viewpoint_calls_llm_with_message() -> None:
+    msg = _msg("2026-07-22 20:16:11", "语音识别的原始内容\\n第二行")
+    calls = []
+
+    def fake_call(base_url, api_key, model, messages):
+        calls.append(messages)
+        return "  - 核心观点一\n- 核心观点二  "
+
+    text = core.extract_viewpoint(msg, call_llm=fake_call)
+    assert text == "- 核心观点一\n- 核心观点二"
+    assert len(calls) == 1
+    assert "语音识别的原始内容\n第二行" in calls[0][-1]["content"]
+    assert "观点" in calls[0][0]["content"]
+
+
+def test_extract_viewpoint_rejects_empty_response() -> None:
+    import pytest
+
+    msg = _msg("2026-07-22 20:16:11", "内容")
+    with pytest.raises(ValueError, match="空"):
+        core.extract_viewpoint(
+            msg, call_llm=lambda *_args: "  \n ",
+        )
+
+
+# ---------- 会话整体观点 ----------
+
+
+def test_conversation_viewpoint_key_tracks_membership_order_and_content() -> None:
+    a = _msg("2026-07-22 20:16:11", "观点内容甲")
+    b = _msg("2026-07-22 20:20:00", "观点内容乙")
+    key = core.conversation_viewpoint_key("会话.txt", [a, b])
+    assert key == core.conversation_viewpoint_key("会话.txt", [a, b])
+    assert key != core.conversation_viewpoint_key("会话.txt", [a])
+    assert key != core.conversation_viewpoint_key("会话.txt", [b, a])
+    assert key != core.conversation_viewpoint_key("其他.txt", [a, b])
+    assert key != core.conversation_viewpoint_key("会话.txt", [a, b], viewpoint_count=2)
+    core.update_message_content(a, "修正后的内容")
+    assert key != core.conversation_viewpoint_key("会话.txt", [a, b])
+
+
+def test_concurrent_cache_saves_do_not_lose_updates(tmp_path) -> None:
+    path = tmp_path / "cache.json"
+    errors = []
+
+    def save(index):
+        try:
+            core.save_cache(path, {}, msg_content_edits={f"k{index}": f"内容{index}"})
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=save, args=(i,)) for i in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert len(core.load_cache_data(path)["msg_content_edits"]) == 1
+
+
+def test_conversation_viewpoint_key_tracks_manual_identity_and_people() -> None:
+    first = _msg("2026-07-22 20:16:11", "重复内容")
+    second = _msg("2026-07-22 20:16:11", "重复内容")
+    assert core.message_key(first) == core.message_key(second)
+    assert core.conversation_viewpoint_key(
+        "会话.txt", [first], selection_keys=["0"]
+    ) != core.conversation_viewpoint_key(
+        "会话.txt", [second], selection_keys=["1"]
+    )
+    assert core.conversation_viewpoint_key(
+        "会话.txt", [first], people=["张三"]
+    ) != core.conversation_viewpoint_key(
+        "会话.txt", [first], people=["李四"]
+    )
+
+
+def test_extract_conversation_viewpoints_summarizes_batches_then_merges() -> None:
+    messages = [_msg(f"2026-07-22 20:16:{i:02d}", f"第{i + 1}条完整聊天内容") for i in range(3)]
+    calls = []
+    progress = []
+
+    def fake_call(llm_messages):
+        calls.append(llm_messages[-1]["content"])
+        if len(calls) < 3:
+            assert "第" in llm_messages[-1]["content"]
+            return f"- 第{len(calls)}批观点"
+        assert all(f"第{i}批观点" in llm_messages[-1]["content"] for i in range(1, 3))
+        return "1. 会话整体观点一\n2. 会话整体观点二"
+
+    text = core.extract_conversation_viewpoints(
+        "会话.txt", messages, call_llm=fake_call, batch_size=2,
+        progress_cb=lambda done, total, phase: progress.append((done, total, phase)),
+    )
+    assert text == "1. 会话整体观点一\n2. 会话整体观点二"
+    assert len(calls) == 3
+    assert "第2条完整聊天内容" in calls[0] and "第3条完整聊天内容" in calls[1]
+    assert progress[-1] == (3, 3, "合并整体观点")
+
+
+def test_conversation_prompt_requires_substantive_viewpoints_and_requested_count() -> None:
+    prompts = []
+
+    def fake_call(llm_messages):
+        prompts.append(llm_messages[0]["content"])
+        return "未识别到明确观点"
+
+    msg = _msg("2026-07-22 20:16:11", "她住院了，明天手术，大家有空来看望。")
+    result = core.extract_conversation_viewpoints(
+        "会话.txt", [msg], call_llm=fake_call, viewpoint_count=2,
+    )
+    assert result == "未识别到明确观点"
+    prompt = prompts[0]
+    assert "最多 2 个" in prompt
+    assert "流水账" in prompt and "不要" in prompt
+    assert "完整论述" in prompt and "依据" in prompt and "局限" in prompt
+    assert "不编造" in prompt
+    assert "每个观点只占一行" in prompt
+
+
+def test_conversation_batch_and_merge_prompts_both_limit_viewpoint_count() -> None:
+    prompts = []
+    messages = [_msg(f"2026-07-22 20:16:{i:02d}", f"第{i}条聊天内容") for i in range(2)]
+
+    def fake_call(llm_messages):
+        prompts.append(llm_messages[0]["content"])
+        return "- 完整观点"
+
+    core.extract_conversation_viewpoints(
+        "会话.txt", messages, call_llm=fake_call, batch_size=1, viewpoint_count=1,
+    )
+    assert len(prompts) == 3
+    assert all("最多 1 个" in prompt for prompt in prompts)
+    assert "跨消息" in prompts[-1]
+
+
+def test_extract_conversation_viewpoints_single_batch_and_empty_input() -> None:
+    msg = _msg("2026-07-22 20:16:11", "只有一条完整聊天内容")
+    calls = []
+
+    def fake_call(llm_messages):
+        calls.append(llm_messages)
+        return "- 唯一观点"
+
+    assert core.extract_conversation_viewpoints("会话.txt", [msg], call_llm=fake_call) == "- 唯一观点"
+    assert len(calls) == 1  # 单批无需额外合并
+    with pytest.raises(ValueError, match="没有可分析"):
+        core.extract_conversation_viewpoints("会话.txt", [], call_llm=fake_call)
+
+
+def test_conversation_analysis_uses_all_messages_and_evidence() -> None:
+    messages = [_msg("2026-07-22 20:16:11", "聊天内容甲"), _msg("2026-07-22 20:20:00", "聊天内容乙")]
+    calls = []
+
+    def fake_call(base_url, api_key, model, llm_messages):
+        calls.append(llm_messages)
+        return "结论：证据不足。"
+
+    report = core.critically_analyze_conversation_viewpoint(
+        messages, "待核查观点", [{"title": "证据", "url": "https://example.com"}],
+        call_llm=fake_call,
+    )
+    prompt = calls[0][-1]["content"]
+    assert report == "结论：证据不足。"
+    assert "聊天内容甲" in prompt and "聊天内容乙" in prompt
+    assert "待核查观点" in prompt and "证据" in prompt
+    assert "会话" in calls[0][0]["content"]
+
+
+def test_cache_data_conversation_viewpoints_roundtrip_and_legacy(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    record = {
+        "viewpoints": "1. 整体观点一\n2. 整体观点二",
+        "analyses": {"整体观点一": {
+            "viewpoint": "整体观点一", "report": "结论：部分支持。",
+            "sources": [{"title": "来源", "url": "https://example.com", "snippet": "摘要"}],
+            "created_at": "2026-12-01T10:00:00",
+        }},
+        "created_at": "2026-12-01T09:00:00",
+    }
+    core.save_cache(path, {}, conversation_viewpoints={"abc": record})
+    assert core.load_cache_data(path)["conversation_viewpoints"] == {"abc": record}
+    manual = {
+        "viewpoints": "1. 手动选择观点", "analyses": {}, "created_at": "2026-12-02",
+        "source": "会话.txt", "mode": "manual", "manual_keys": ["key-a", "key-b"],
+        "limit": 0, "viewpoint_count": 1,
+    }
+    core.save_cache(path, {}, conversation_viewpoints={"manual": manual})
+    assert core.load_cache_data(path)["conversation_viewpoints"]["manual"] == manual
+    path.write_text(json.dumps({"version": 5, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["conversation_viewpoints"] == {}
+
+
+def test_cache_data_viewpoints_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    msg = _msg("2026-07-22 20:16:11", "原始内容")
+    key = core.viewpoint_key(msg)
+    core.save_cache(path, {}, msg_viewpoints={key: "核心观点"})
+    assert core.load_cache_data(path)["msg_viewpoints"] == {key: "核心观点"}
+    path.write_text(json.dumps({"version": 3, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["msg_viewpoints"] == {}
+
+
+# ---------- U深搜观点批判分析 ----------
+
+
+def test_split_viewpoints_into_independent_items() -> None:
+    assert core.split_viewpoints("1. 观点一\n2. 观点二\n\n- 观点三") == [
+        "观点一", "观点二", "观点三",
+    ]
+    assert core.split_viewpoints("只有一条观点") == ["只有一条观点"]
+    assert core.split_viewpoints("  \n ") == []
+
+
+def test_unifuncs_web_search_posts_query_and_normalizes_results(monkeypatch) -> None:
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "code": 0,
+                "message": "OK",
+                "data": {"webPages": [{
+                    "name": "证据标题",
+                    "url": "https://example.com/evidence",
+                    "snippet": "证据摘要",
+                    "siteName": "示例网站",
+                    "datePublished": "2026-01-01",
+                }]},
+            }).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    results = core.unifuncs_web_search("测试观点", "test-key", count=5)
+
+    assert captured["url"] == "https://api.unifuncs.com/api/web-search/search"
+    assert captured["headers"].get("Authorization") == "Bearer test-key"
+    assert captured["payload"] == {"query": "测试观点", "page": 1, "count": 5, "format": "json"}
+    assert captured["timeout"] == 180
+    assert results == [{
+        "title": "证据标题",
+        "url": "https://example.com/evidence",
+        "snippet": "证据摘要",
+        "site_name": "示例网站",
+        "date_published": "2026-01-01",
+    }]
+
+
+def test_openai_chat_call_allows_long_analysis(monkeypatch) -> None:
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "分析结果"}}]}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    assert core.openai_chat_call("https://example.com/v1", "key", "model", []) == "分析结果"
+    assert captured["timeout"] == 300
+
+
+def test_unifuncs_web_search_rejects_api_error(monkeypatch) -> None:
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"code": -20021, "message": "API Key无效"}).encode("utf-8")
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    import pytest
+
+    with pytest.raises(RuntimeError, match="API Key无效"):
+        core.unifuncs_web_search("测试观点", "bad-key")
+
+
+def test_critically_analyze_viewpoint_uses_search_evidence() -> None:
+    msg = _msg("2026-07-22 20:16:11", "原始聊天内容")
+    calls = []
+
+    def fake_call(base_url, api_key, model, messages):
+        calls.append(messages)
+        return "结论：证据不足。"
+
+    report = core.critically_analyze_viewpoint(
+        msg,
+        "观点一",
+        [{"title": "证据标题", "url": "https://example.com", "snippet": "证据摘要"}],
+        call_llm=fake_call,
+    )
+
+    assert report == "结论：证据不足。"
+    prompt = calls[0][-1]["content"]
+    assert "观点一" in prompt and "原始聊天内容" in prompt
+    assert "证据标题" in prompt and "https://example.com" in prompt
+    assert "批判" in calls[0][0]["content"]
+
+
+def test_viewpoint_analysis_key_changes_with_viewpoint_and_content() -> None:
+    msg = _msg("2026-07-22 20:16:11", "原始内容")
+    key = core.viewpoint_analysis_key(msg, "观点一")
+    assert key == core.viewpoint_analysis_key(msg, " 观点一 ")
+    assert key != core.viewpoint_analysis_key(msg, "观点二")
+    core.update_message_content(msg, "修正后的内容")
+    assert key != core.viewpoint_analysis_key(msg, "观点一")
+
+
+def test_cache_data_viewpoint_analyses_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "classify_cache.json"
+    msg = _msg("2026-07-22 20:16:11", "原始内容")
+    key = core.viewpoint_analysis_key(msg, "观点一")
+    analysis = {
+        "viewpoint": "观点一",
+        "report": "结论：证据不足。",
+        "sources": [{"title": "证据", "url": "https://example.com", "snippet": "摘要"}],
+        "created_at": "2026-12-01T10:00:00",
+    }
+    core.save_cache(path, {}, msg_viewpoint_analyses={key: analysis})
+    assert core.load_cache_data(path)["msg_viewpoint_analyses"] == {key: analysis}
+    path.write_text(json.dumps({"version": 4, "entries": {}}), encoding="utf-8")
+    assert core.load_cache_data(path)["msg_viewpoint_analyses"] == {}
 
 
 def test_apply_writes_tags_suffix(tmp_path: Path) -> None:

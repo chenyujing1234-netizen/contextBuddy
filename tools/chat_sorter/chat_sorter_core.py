@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.request
@@ -95,7 +96,8 @@ class ChatMessage:
     sender_display: str
     sender_username: str
     content: str
-    line: str  # 原始消息行，写入目标文件时原样保留
+    line: str  # 消息行（内容修正后同步更新，写入目标文件时原样保留）
+    original_content: str | None = None  # 源文件中的原始内容；稳定消息键与修正恢复用
     people: list[str] = field(default_factory=list)  # 用户标注的涉及人物（参与 LLM 判断与写入）
     tags: list[str] = field(default_factory=list)  # 用户打的消息标记（有待确认/加入计划，参与写入）
 
@@ -140,6 +142,7 @@ def parse_chat_txt(file_path: str | os.PathLike) -> list[ChatMessage]:
                 sender_username=match.group(3),
                 content=match.group(4),
                 line=line,
+                original_content=match.group(4),
             )
         )
     return messages
@@ -163,10 +166,28 @@ TAG_ADD_PLAN = "加入计划"
 MESSAGE_TAGS = (TAG_DIG_DEEPER, TAG_ADD_PLAN)
 
 
-def normalize_tags(tags) -> list[str]:
-    """标记列表规整：只保留已知类型，按 MESSAGE_TAGS 定义顺序去重保序。"""
+def normalize_custom_message_tags(tags) -> list[str]:
+    """自定义类别规整：去重保序，过滤内置类别、超长名称及会破坏标注格式的字符。"""
+    if not isinstance(tags, (list, tuple)):
+        return []
+    result = []
+    for value in tags:
+        tag = str(value).strip()
+        if (not tag or len(tag) > 20 or tag in MESSAGE_TAGS or tag in result
+                or re.search(r"[、；，\r\n（）]", tag)):
+            continue
+        result.append(tag)
+    return result
+
+
+def message_tag_types(custom_tags=None) -> list[str]:
+    return [*MESSAGE_TAGS, *normalize_custom_message_tags(custom_tags)]
+
+
+def normalize_tags(tags, custom_tags=None) -> list[str]:
+    """标记列表规整：只保留内置和已登记的自定义类型，按类别列表顺序去重保序。"""
     picked = {str(t).strip() for t in tags or [] if str(t).strip()}
-    return [t for t in MESSAGE_TAGS if t in picked]
+    return [t for t in message_tag_types(custom_tags) if t in picked]
 
 
 # 汉字（CJK 统一表意文字基本区，不含中文标点）
@@ -271,8 +292,13 @@ def parse_llm_results(text: str) -> dict[int, tuple[str, str]]:
     return out
 
 
+LLM_REQUEST_TIMEOUT = 300
+WEB_SEARCH_TIMEOUT = 180
+
+
 def openai_chat_call(
-    base_url: str, api_key: str, model: str, messages: list[dict], *, timeout: int = 120
+    base_url: str, api_key: str, model: str, messages: list[dict], *,
+    timeout: int = LLM_REQUEST_TIMEOUT,
 ) -> str:
     """调用 OpenAI 兼容的 /chat/completions，返回助手文本（仅用标准库）。"""
     url = str(base_url or "").rstrip("/") + "/chat/completions"
@@ -292,13 +318,285 @@ def openai_chat_call(
 
 # ---------- 分类缓存（跨会话复用，同一消息不重复分析） ----------
 
-CACHE_VERSION = 2
+CACHE_VERSION = 8
+_CACHE_WRITE_LOCK = threading.RLock()
+UNIFUNCS_SEARCH_URL = "https://api.unifuncs.com/api/web-search/search"
+
+
+def viewpoint_key(msg: ChatMessage) -> str:
+    """观点缓存的键：基于当前消息内容，纠错后旧观点自动失效。"""
+    return hashlib.sha1(msg.content.encode("utf-8")).hexdigest()
+
+
+def extract_viewpoint(msg: ChatMessage, *, call_llm) -> str:
+    """让 LLM 用中文概括聊天内容的核心观点；返回非空文本，失败/空响应抛异常。"""
+    prompt = (
+        "请提取下面这段聊天内容的核心观点，用中文简洁列出 1 至 3 点。"
+        "只依据原文，不要补充推测；如果只是闲聊或没有明确观点，请说明“未识别到明确观点”。"
+        "直接输出观点列表，不要解释提取过程。"
+    )
+    response = call_llm(
+        msg.time_str, msg.sender_display, msg.content,
+        [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": msg.content.replace("\\n", "\n")},
+        ],
+    )
+    text = str(response or "").strip()
+    if not text:
+        raise ValueError("LLM 返回了空观点，请重试。")
+    return text
+
+
+def conversation_viewpoint_key(
+    source: str, messages: list[ChatMessage], *, viewpoint_count: int = 1,
+    selection_keys: list[str] | None = None, people: list[str] | None = None,
+) -> str:
+    """会话观点缓存键：来源、范围、人物、观点数量及手动选择身份变化都会失效。"""
+    parts = [str(source), str(max(1, min(10, int(viewpoint_count))))]
+    if people:
+        parts.append("people:" + json.dumps(sorted(set(people)), ensure_ascii=False, separators=(",", ":")))
+    if selection_keys is not None:
+        parts.append("selection:" + json.dumps(list(selection_keys), ensure_ascii=False, separators=(",", ":")))
+    for msg in messages:
+        parts.append(f"{message_key(msg)}|{msg.content}")
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _conversation_lines(messages: list[ChatMessage], *, char_limit: int = 20000) -> str:
+    lines = []
+    remaining = char_limit
+    for index, msg in enumerate(messages, start=1):
+        header = f"{index}. [{msg.time_str}] {msg.sender_display}: "
+        content = msg.content.replace("\\n", "\n")
+        if msg.people:
+            content += f"（涉及人物：{'、'.join(msg.people)}）"
+        if remaining <= 0:
+            lines.append(f"（其余 {len(messages) - index + 1} 条消息因长度限制未附上）")
+            break
+        lines.append(header + content[:remaining])
+        remaining -= len(header) + len(content)
+    return "\n".join(lines)
+
+
+def _conversation_viewpoint_prompt(count: int, *, merged: bool = False) -> str:
+    task = (
+        "下面是整段会话各批次的观点摘要，请跨消息合并去重后提炼。"
+        if merged else "请从下面这批聊天消息中提炼。"
+    )
+    return (
+        "你是一名善于从日常聊天中提炼思想观点的分析助手。"
+        + task
+        + f"最多 {count} 个有讨论价值的核心观点；优先选择最有价值的一个，不要为了凑数硬凑。\n"
+        "观点必须是可被认同、质疑或讨论的判断，并给出完整论述，包括：核心主张、原文依据、适用条件或局限。"
+        "每个观点应达到约 80 至 180 字，不能只是简短摘要。\n"
+        "不要把住院、手术、吃饭、出行、寒暄等生活流水账和通知当成观点；"
+        "可以从多条消息中归纳共同态度、价值取向或争议，但不编造聊天中不存在的因果关系。\n"
+        "只依据原文，不补充推测；如果确实没有明确观点，直接输出“未识别到明确观点”。\n"
+        "每个观点只占一行，不在观点内部换行；不要输出分析过程、标题层级或额外解释。"
+    )
+
+
+def extract_conversation_viewpoints(
+    source: str, messages: list[ChatMessage], *, call_llm,
+    batch_size: int = 30, viewpoint_count: int = 1, progress_cb=None,
+) -> str:
+    """整段会话提取有依据的整体观点：长会话先分批总结，再合并。"""
+    if not messages:
+        raise ValueError("没有可分析的消息。")
+    viewpoint_count = max(1, min(10, int(viewpoint_count)))
+    batch_size = max(1, int(batch_size))
+    batches = [messages[i:i + batch_size] for i in range(0, len(messages), batch_size)]
+    total = len(batches) + (1 if len(batches) > 1 else 0)
+    summaries = []
+    for index, batch in enumerate(batches, start=1):
+        llm_messages = [
+            {"role": "system", "content": _conversation_viewpoint_prompt(viewpoint_count)},
+            {"role": "user", "content": _conversation_lines(batch, char_limit=12000)},
+        ]
+        summary = str(call_llm(llm_messages) or "").strip()
+        if not summary:
+            raise ValueError(f"第 {index} 批消息总结为空，请重试。")
+        summaries.append(summary)
+        if progress_cb:
+            progress_cb(index, total, f"正在总结第 {index}/{len(batches)} 批")
+    if len(batches) == 1:
+        return summaries[0]
+    llm_messages = [
+        {"role": "system", "content": _conversation_viewpoint_prompt(viewpoint_count, merged=True)},
+        {"role": "user", "content": "\n\n".join(
+            f"第 {i} 批摘要：\n{text}" for i, text in enumerate(summaries, start=1)
+        )},
+    ]
+    merged = str(call_llm(llm_messages) or "").strip()
+    if not merged:
+        raise ValueError("LLM 返回了空会话观点，请重试。")
+    if progress_cb:
+        progress_cb(total, total, "合并整体观点")
+    return merged
+
+
+def split_viewpoints(text: str) -> list[str]:
+    """把观点文本按行拆成独立条目，去掉编号和项目符号。"""
+    viewpoints = []
+    for raw in str(text or "").splitlines():
+        item = re.sub(r"^\s*(?:[-*•]|\d+\s*[.、)）])\s*", "", raw).strip()
+        if item:
+            viewpoints.append(item)
+    return viewpoints
+
+
+def unifuncs_web_search(
+    query: str, api_key: str, *, count: int = 8, timeout: int = WEB_SEARCH_TIMEOUT
+) -> list[dict]:
+    """调用 U深搜 web-search，返回标准化网页证据列表。"""
+    query = str(query or "").strip()
+    if not query:
+        raise ValueError("搜索关键词不能为空。")
+    if not str(api_key or "").strip():
+        raise ValueError("缺少 U深搜 API 密钥。")
+    payload = json.dumps(
+        {"query": query, "page": 1, "count": max(1, min(50, count)), "format": "json"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        UNIFUNCS_SEARCH_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {str(api_key).strip()}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if body.get("code") != 0:
+        raise RuntimeError(str(body.get("message") or "U深搜搜索失败。"))
+    pages = (body.get("data") or {}).get("webPages") or []
+    return [
+        {
+            "title": str(page.get("name") or ""),
+            "url": str(page.get("url") or ""),
+            "snippet": str(page.get("snippet") or page.get("summary") or ""),
+            "site_name": str(page.get("siteName") or ""),
+            "date_published": str(page.get("datePublished") or ""),
+        }
+        for page in pages if isinstance(page, dict)
+    ]
+
+
+def _critical_analysis_messages(time_str, sender_display, content, viewpoint, search_results):
+    evidence = [
+        {
+            "编号": index,
+            "标题": item.get("title", ""),
+            "链接": item.get("url", ""),
+            "摘要": item.get("snippet", ""),
+            "网站": item.get("site_name", ""),
+            "发布日期": item.get("date_published", ""),
+        }
+        for index, item in enumerate(search_results or [], start=1)
+    ]
+    system_prompt = (
+        "你是一名严谨的事实核查与批判性分析助手。请只依据给定聊天内容和网页搜索证据，"
+        "分析指定观点，不要补充证据中没有的事实。输出中文，包含以下部分：\n"
+        "1. 结论：得到支持、部分得到支持、证据不足或与证据冲突；\n"
+        "2. 关键依据：逐条说明并标注来源编号，如 [1]；\n"
+        "3. 反例、假设与局限：指出观点可能忽略的条件、反证和证据偏差；\n"
+        "4. 下一步核验建议：列出最值得进一步确认的问题。\n"
+        "如果搜索结果与观点无关或不足，请明确说明，不要强行支持或否定。"
+    )
+    user_prompt = (
+        f"聊天内容：\n{content}\n\n"
+        f"待分析观点：\n{viewpoint}\n\n"
+        f"网页搜索证据：\n{json.dumps(evidence, ensure_ascii=False, indent=2)}"
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def critically_analyze_viewpoint(
+    msg: ChatMessage, viewpoint: str, search_results: list[dict], *, call_llm
+) -> str:
+    """让 LLM 基于 U深搜证据对消息观点做批判性分析，并要求标注来源编号。"""
+    llm_messages = _critical_analysis_messages(
+        msg.time_str, msg.sender_display, msg.content.replace("\\n", "\n"),
+        viewpoint, search_results,
+    )
+    response = call_llm(
+        msg.time_str, msg.sender_display, msg.content, llm_messages,
+    )
+    report = str(response or "").strip()
+    if not report:
+        raise ValueError("LLM 返回了空分析报告，请重试。")
+    return report
+
+
+def critically_analyze_conversation_viewpoint(
+    messages: list[ChatMessage], viewpoint: str, search_results: list[dict], *, call_llm
+) -> str:
+    """以整段会话为背景，基于 U深搜证据批判分析一个整体观点。"""
+    if not messages:
+        raise ValueError("没有可分析的会话内容。")
+    content = _conversation_lines(messages, char_limit=30000)
+    llm_messages = _critical_analysis_messages(
+        messages[0].time_str, "会话整体", content, viewpoint, search_results,
+    )
+    llm_messages[0]["content"] = "分析对象是整段会话，不是单条消息。" + llm_messages[0]["content"]
+    response = call_llm(
+        messages[0].time_str, "会话整体", content, llm_messages,
+    )
+    report = str(response or "").strip()
+    if not report:
+        raise ValueError("LLM 返回了空分析报告，请重试。")
+    return report
+
+
+def viewpoint_analysis_key(msg: ChatMessage, viewpoint: str) -> str:
+    """分析缓存键：消息当前内容与观点文本都变化时失效。"""
+    normalized = str(viewpoint or "").strip()
+    raw = f"{viewpoint_key(msg)}|{normalized}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def message_key(msg: ChatMessage) -> str:
-    """消息的稳定键：时间+发送者+内容 的哈希（与行号无关，导出新增消息也不受影响）。"""
-    raw = f"{msg.time_str}|{msg.sender_username}|{msg.content}"
+    """消息的稳定键：时间+发送者+原始内容 的哈希。
+
+    用户修正识别错别字后 content 会变化，但 original_content 不变，
+    因此人物/标记/废弃/导出记录仍能继续关联到同一条消息。
+    """
+    original = msg.original_content if msg.original_content is not None else msg.content
+    raw = f"{msg.time_str}|{msg.sender_username}|{original}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def normalize_message_content(text: str) -> str:
+    """把编辑框中的真实换行还原为导出格式的字面量 ``\\n``，保证一条消息仍只占一行。"""
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+
+
+def update_message_content(msg: ChatMessage, content: str) -> bool:
+    """修正消息内容并同步重建消息行，返回内容是否发生变化。
+
+    首次修正时记下 original_content，保证 message_key 稳定；后续重复修正仍基于
+    源文件原始内容。消息行只替换正则匹配到的内容段，时间/发送者前缀原样保留。
+    """
+    if msg.original_content is None:
+        msg.original_content = msg.content
+    new_content = normalize_message_content(content)
+    changed = new_content != msg.content
+    if not changed:
+        return False
+    msg.content = new_content
+    match = MESSAGE_LINE_RE.match(msg.line)
+    if match:
+        msg.line = msg.line[:match.start(4)] + new_content
+    else:
+        msg.line = f"[{msg.time_str}] {msg.sender_display}({msg.sender_username}): {new_content}"
+    return True
 
 
 def normalize_people(people) -> list[str]:
@@ -311,12 +609,74 @@ def normalize_people(people) -> list[str]:
     return out
 
 
+def _normalize_viewpoint_analysis(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    report = str(value.get("report") or "").strip()
+    if not report:
+        return None
+    raw_sources = value.get("sources")
+    sources = []
+    if isinstance(raw_sources, list):
+        for item in raw_sources:
+            if not isinstance(item, dict):
+                continue
+            source = {
+                "title": str(item.get("title") or ""),
+                "url": str(item.get("url") or ""),
+                "snippet": str(item.get("snippet") or ""),
+            }
+            for key in ("site_name", "date_published"):
+                if item.get(key):
+                    source[key] = str(item[key])
+            sources.append(source)
+    return {
+        "viewpoint": str(value.get("viewpoint") or "").strip(),
+        "report": report,
+        "sources": sources,
+        "created_at": str(value.get("created_at") or ""),
+    }
+
+
+def _normalize_conversation_viewpoint(value) -> dict | None:
+    if not isinstance(value, dict) or not str(value.get("viewpoints") or "").strip():
+        return None
+    raw_analyses = value.get("analyses")
+    analyses = {}
+    if isinstance(raw_analyses, dict):
+        for key, item in raw_analyses.items():
+            analysis = _normalize_viewpoint_analysis(item)
+            if analysis is not None:
+                analyses[str(key)] = analysis
+    record = {
+        "viewpoints": str(value["viewpoints"]).strip(),
+        "analyses": analyses,
+        "created_at": str(value.get("created_at") or ""),
+    }
+    if value.get("source") is not None:
+        record["source"] = str(value.get("source") or "")
+    for key in ("limit", "viewpoint_count"):
+        if isinstance(value.get(key), int):
+            record[key] = value[key]
+    if value.get("mode") == "manual":
+        record["mode"] = "manual"
+        manual_keys = value.get("manual_keys")
+        if isinstance(manual_keys, list):
+            record["manual_keys"] = list(dict.fromkeys(
+                key for key in manual_keys if isinstance(key, str) and key
+            ))
+    return record
+
+
 def load_cache_data(path: str | os.PathLike) -> dict:
-    """读取完整缓存 {"people","msg_people","msg_tags","msg_discarded","msg_exported","entries"}；缺失或损坏返回空结构。
+    """读取完整缓存（people/msg_people/msg_tags/msg_content_edits/msg_discarded/msg_exported/entries）。
 
     - people：用户在标注对话框里新增的列表外人物（跨会话保留）；
     - msg_people：message_key -> 人物标注，重启后恢复每条消息的标注；
     - msg_tags：message_key -> 消息标记（有待确认/加入计划），重启后恢复每条消息的打标；
+    - msg_content_edits：message_key -> 修正后的内容，重启后恢复语音识别纠错；
+    - msg_viewpoints：viewpoint_key -> 观点文本，重启后恢复手动提取的观点；
+    - msg_viewpoint_analyses：viewpoint_analysis_key -> 批判分析报告与来源，重启后恢复；
     - msg_discarded：message_key -> 废弃标记（True=手动废弃，False=保留系统/附件行）；
     - msg_exported：message_key -> 已导出日期（人物消息导出去重，避免重复保存）；
     - entries：分类结果缓存（含 people，供判断标注变化后是否需要重新分析）。
@@ -330,18 +690,40 @@ def load_cache_data(path: str | os.PathLike) -> dict:
         data = {}
     entries = data.get("entries")
     raw_people = data.get("people")
+    custom_message_tags = normalize_custom_message_tags(data.get("custom_message_tags"))
     msg_people = data.get("msg_people")
     msg_tags = data.get("msg_tags")
+    msg_content_edits = data.get("msg_content_edits")
+    msg_viewpoints = data.get("msg_viewpoints")
+    msg_viewpoint_analyses = data.get("msg_viewpoint_analyses")
+    conversation_viewpoints = data.get("conversation_viewpoints")
     msg_discarded = data.get("msg_discarded")
     msg_exported = data.get("msg_exported")
     return {
         "people": normalize_people(raw_people) if isinstance(raw_people, list) else [],
+        "custom_message_tags": custom_message_tags,
         "msg_people": {
             str(k): normalize_people(v) for k, v in msg_people.items()
         } if isinstance(msg_people, dict) else {},
         "msg_tags": {
-            str(k): normalize_tags(v) for k, v in msg_tags.items()
+            str(k): normalize_tags(v, custom_message_tags) for k, v in msg_tags.items()
         } if isinstance(msg_tags, dict) else {},
+        "msg_content_edits": {
+            str(k): str(v) for k, v in msg_content_edits.items()
+        } if isinstance(msg_content_edits, dict) else {},
+        "msg_viewpoints": {
+            str(k): str(v).strip() for k, v in msg_viewpoints.items() if str(v).strip()
+        } if isinstance(msg_viewpoints, dict) else {},
+        "msg_viewpoint_analyses": {
+            str(k): analysis
+            for k, value in (msg_viewpoint_analyses.items() if isinstance(msg_viewpoint_analyses, dict) else [])
+            if (analysis := _normalize_viewpoint_analysis(value)) is not None
+        },
+        "conversation_viewpoints": {
+            str(k): record
+            for k, value in (conversation_viewpoints.items() if isinstance(conversation_viewpoints, dict) else [])
+            if (record := _normalize_conversation_viewpoint(value)) is not None
+        },
         "msg_discarded": {
             str(k): bool(v) for k, v in msg_discarded.items()
         } if isinstance(msg_discarded, dict) else {},
@@ -362,25 +744,49 @@ def save_cache(
     cache: dict,
     *,
     people: list | None = None,
+    custom_message_tags: list | None = None,
     msg_people: dict | None = None,
     msg_tags: dict | None = None,
+    msg_content_edits: dict | None = None,
+    msg_viewpoints: dict | None = None,
+    msg_viewpoint_analyses: dict | None = None,
+    conversation_viewpoints: dict | None = None,
     msg_discarded: dict | None = None,
     msg_exported: dict | None = None,
 ) -> None:
-    """原子写入完整缓存（先写临时文件再整体替换）。"""
-    tmp = f"{os.fspath(path)}.tmp"
-    data = {
-        "version": CACHE_VERSION,
-        "people": normalize_people(people),
-        "msg_people": {str(k): normalize_people(v) for k, v in (msg_people or {}).items()},
-        "msg_tags": {str(k): normalize_tags(v) for k, v in (msg_tags or {}).items()},
-        "msg_discarded": {str(k): bool(v) for k, v in (msg_discarded or {}).items()},
-        "msg_exported": {str(k): str(v) for k, v in (msg_exported or {}).items()},
-        "entries": cache,
-    }
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    """原子写入完整缓存（先写独立临时文件再整体替换）。"""
+    with _CACHE_WRITE_LOCK:
+        custom_message_tags = normalize_custom_message_tags(custom_message_tags)
+        data = {
+            "version": CACHE_VERSION,
+            "people": normalize_people(people),
+            "custom_message_tags": custom_message_tags,
+            "msg_people": {str(k): normalize_people(v) for k, v in (msg_people or {}).items()},
+            "msg_tags": {str(k): normalize_tags(v, custom_message_tags) for k, v in (msg_tags or {}).items()},
+            "msg_content_edits": {str(k): str(v) for k, v in (msg_content_edits or {}).items()},
+            "msg_viewpoints": {str(k): str(v).strip() for k, v in (msg_viewpoints or {}).items() if str(v).strip()},
+            "msg_viewpoint_analyses": {
+                str(k): analysis
+                for k, value in (msg_viewpoint_analyses or {}).items()
+                if (analysis := _normalize_viewpoint_analysis(value)) is not None
+            },
+            "conversation_viewpoints": {
+                str(k): record
+                for k, value in (conversation_viewpoints or {}).items()
+                if (record := _normalize_conversation_viewpoint(value)) is not None
+            },
+            "msg_discarded": {str(k): bool(v) for k, v in (msg_discarded or {}).items()},
+            "msg_exported": {str(k): str(v) for k, v in (msg_exported or {}).items()},
+            "entries": cache,
+        }
+        fd, tmp = tempfile.mkstemp(prefix=Path(path).name + ".", suffix=".tmp", dir=Path(path).parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def cache_lookup(cache: dict, msg: ChatMessage, cand_index: dict) -> ClassifyResult | None:

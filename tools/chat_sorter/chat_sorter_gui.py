@@ -1,7 +1,7 @@
 """文件传输助手聊天分类工具——tkinter 界面。
 
 流程：选好源文件与素材根目录 -> 点“加载”先展示全部消息，双击行弹出内容详情
-并在窗口内标注“涉及人物”、打消息标记（有待确认的信息可以深挖/加入计划）-> 点“分析”
+并在窗口内修正消息内容（语音识别纠错）、标注“涉及人物”、打消息标记（有待确认的信息可以深挖/加入计划）-> 点“分析”
 （LLM 把人物标注一并考虑，逐批推荐目录，只推荐不写盘）-> 在表格中查看/修改目标目录
 -> 点“确认写入”把消息连同人物标注、消息标记一起追加到各目录的 txt。
 LLM 配置保存在脚本旁的 llm_config.json，下次启动自动加载。
@@ -14,11 +14,13 @@ import queue
 import threading
 import time
 import tkinter as tk
-from datetime import date, timedelta
+import webbrowser
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import chat_sorter_core as core
+from conversation_webview import ConversationWebViewWindow
 
 DEFAULT_SOURCE = (
     r"D:\weChat_assistance\素材\我\我的微信导出数据\wxid_jzemtwvdyvml21"
@@ -47,6 +49,20 @@ def load_llm_config() -> dict:
         return {}
 
 
+def _normalize_source_history(values) -> list[str]:
+    history = []
+    seen = set()
+    for value in values or []:
+        source = str(value).strip()
+        key = source.casefold()
+        if source and key not in seen:
+            history.append(source)
+            seen.add(key)
+        if len(history) >= 20:
+            break
+    return history
+
+
 def save_llm_config(cfg: dict) -> None:
     try:
         CONFIG_PATH.write_text(
@@ -73,8 +89,15 @@ class ChatSorterApp(tk.Tk):
         self._row_count = 0  # 上次填充的行数（detach 隐藏的行清表时也要删掉）
         self._cache: dict = {}  # 分类缓存 entries（加载时从磁盘读取）
         self._custom_people: list[str] = []  # 用户新增的列表外人物（持久化在缓存文件）
+        self._custom_message_tags: list[str] = []  # 用户新增的消息标记类别（跨窗口、重启复用）
         self._msg_people: dict[str, list[str]] = {}  # message_key -> 人物标注（持久化，重启后恢复）
         self._msg_tags: dict[str, list[str]] = {}  # message_key -> 消息标记（持久化，重启后恢复）
+        self._msg_content_edits: dict[str, str] = {}  # message_key -> 修正后的内容（语音识别纠错，重启后恢复）
+        self._msg_viewpoints: dict[str, str] = {}  # viewpoint_key -> 核心观点（手动提取，重启后恢复）
+        self._msg_viewpoint_analyses: dict[str, dict] = {}  # analysis_key -> 批判分析报告与来源
+        self._conversation_viewpoints: dict[str, dict] = {}  # 会话缓存键 -> 整体观点及其分析
+        self._conversation_window: ConversationWebViewWindow | None = None
+        self._viewpoint_callbacks: dict[object, tuple] = {}  # 观点请求 token -> 主线程结果回调
         self._msg_discarded: dict[str, bool] = {}  # message_key -> 废弃标记（持久化；False=保留系统/附件行）
         self._msg_exported: dict[str, str] = {}  # message_key -> 已导出日期（持久化，导出时去重）
         self._loaded_sig: tuple | None = None  # 已加载数据的 (源文件, 根目录, 深度)
@@ -102,7 +125,10 @@ class ChatSorterApp(tk.Tk):
 
         ttk.Label(top, text="源文件:").grid(row=0, column=0, sticky="w", pady=2)
         self.src_var = tk.StringVar(value=cfg.get("source", DEFAULT_SOURCE))
-        ttk.Entry(top, textvariable=self.src_var).grid(row=0, column=1, sticky="ew", padx=4)
+        source_history = _normalize_source_history(cfg.get("source_history"))
+        self.src_combo = ttk.Combobox(top, textvariable=self.src_var, values=source_history)
+        self.src_combo.grid(row=0, column=1, sticky="ew", padx=4)
+        self.src_combo.bind("<<ComboboxSelected>>", lambda _e: self.src_var.set(self.src_combo.get()))
         ttk.Button(top, text="浏览…", command=self._browse_source).grid(row=0, column=2)
 
         ttk.Label(top, text="素材根目录:").grid(row=1, column=0, sticky="w", pady=2)
@@ -141,11 +167,19 @@ class ChatSorterApp(tk.Tk):
         ttk.Spinbox(out_row, from_=0, to=3650, textvariable=self.recent_var, width=6).pack(side="left", padx=3)
         self.load_btn = ttk.Button(out_row, text="加 载", command=self._load_data)
         self.load_btn.pack(side="left", padx=(18, 4))
-        self.analyze_btn = ttk.Button(out_row, text="分 析", command=self._start_analysis)
+        self.analyze_btn = ttk.Button(out_row, text="分类分析", command=self._start_analysis)
         self.analyze_btn.pack(side="left", padx=(0, 4))
+        ttk.Button(out_row, text="会话观点分析", command=self._show_conversation_viewpoints).pack(side="left")
+
+        ttk.Label(top, text="U深搜密钥:").grid(row=4, column=0, sticky="w", pady=2)
+        self.unifuncs_key_var = tk.StringVar(value=cfg.get("unifuncs_api_key", ""))
+        ttk.Entry(top, textvariable=self.unifuncs_key_var, show="*").grid(
+            row=4, column=1, sticky="ew", padx=4
+        )
+        ttk.Label(top, text="用于对观点进行 U深搜批判分析").grid(row=4, column=2, sticky="w")
 
         self.status_var = tk.StringVar(
-            value="先点“加 载”展示全部消息，双击行查看内容并标注“涉及人物”，再点“分 析”让 LLM 推荐目录（分析不写任何文件）。"
+            value="先点“加 载”展示全部消息，双击行查看/修正内容并标注“涉及人物”，再点“分类分析”让 LLM 推荐目录（分析不写任何文件）。"
         )
         ttk.Label(self, textvariable=self.status_var, padding=(12, 2)).pack(fill="x")
 
@@ -175,11 +209,14 @@ class ChatSorterApp(tk.Tk):
         )
 
         # 列表区：先建容器，Treeview 必须以容器为父级，
-        # 否则列表会被排到主窗口底部，中间只剩一片空白
+        # 否则列表会被排到主窗口底部，中间只剩一片空白。
+        # 内部用 grid：Treeview 请求宽度大于容器时，pack 会把后放的滚动条挤成 1×1。
         tree_frame = ttk.Frame(self)
         tree_frame.pack(fill="both", expand=True, padx=10, pady=4)
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
 
-        columns = ("idx", "time", "preview", "people", "tags", "dir", "reason")
+        columns = ("idx", "time", "preview", "people", "tags", "viewpoint", "dir", "reason")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended")
         for col, text, width, anchor in (
             ("idx", "序号", 52, "e"),
@@ -187,6 +224,7 @@ class ChatSorterApp(tk.Tk):
             ("preview", "内容预览", 380, "w"),
             ("people", "涉及人物（双击标注）", 140, "w"),
             ("tags", "消息标记（双击打标）", 150, "w"),
+            ("viewpoint", "观点/批判分析", 250, "w"),
             ("dir", "推荐目录（可修改）", 220, "w"),
             ("reason", "LLM 理由", 190, "w"),
         ):
@@ -201,8 +239,8 @@ class ChatSorterApp(tk.Tk):
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         ybar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ybar.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        ybar.pack(side="right", fill="y")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
 
         bottom = ttk.Frame(self, padding=(10, 6))
         bottom.pack(fill="x")
@@ -244,6 +282,19 @@ class ChatSorterApp(tk.Tk):
         path = filedialog.askdirectory(title="选择素材根目录")
         if path:
             self.root_var.set(path)
+
+    def _remember_source(self, source: str) -> None:
+        """记录成功加载的源文件，最近使用的排在最前，最多保留 20 个。"""
+        source = source.strip()
+        if not source:
+            return
+        cfg = load_llm_config()
+        cfg["source"] = source
+        cfg["source_history"] = _normalize_source_history(
+            [source] + list(cfg.get("source_history") or [])
+        )
+        save_llm_config(cfg)
+        self.src_combo.configure(values=cfg["source_history"])
 
     def _load_data(self) -> bool:
         """解析源文件 + 扫描候选目录 + 读取人物标注缓存，先把所有数据展示到表格。
@@ -290,8 +341,18 @@ class ChatSorterApp(tk.Tk):
         cache_data = core.load_cache_data(CACHE_PATH)
         self._cache = cache_data["entries"]
         self._custom_people = cache_data["people"]
+        self._custom_message_tags = cache_data["custom_message_tags"]
         self._msg_people = cache_data["msg_people"]
         self._msg_tags = cache_data["msg_tags"]
+        self._msg_content_edits = cache_data["msg_content_edits"]
+        self._msg_viewpoints = cache_data["msg_viewpoints"]
+        self._msg_viewpoint_analyses = cache_data["msg_viewpoint_analyses"]
+        self._conversation_viewpoints = cache_data["conversation_viewpoints"]
+        # 先恢复语音识别纠错（message_key 基于原始内容，修正后键仍稳定）
+        for m in messages:
+            edited = self._msg_content_edits.get(core.message_key(m))
+            if edited is not None:
+                core.update_message_content(m, edited)
         # 涉及人员固定包含“我”：历史标注一并补上（空标注保持为空）
         for key, people in self._msg_people.items():
             self._msg_people[key] = core.ensure_self(people)
@@ -325,8 +386,9 @@ class ChatSorterApp(tk.Tk):
             + (f"（最近 {recent_days} 天外已过滤 {recent_dropped} 条）" if recent_dropped else "")
             + (f"（已过滤 {filtered} 条汉字不足 {MIN_CHINESE_CHARS} 个的行）" if filtered else "")
             + (f"，其中废弃 {discarded_cnt} 条" if discarded_cnt else "")
-            + "。双击行弹出内容详情，可修改“涉及人物”并打消息标记；右击行可标记/取消废弃；点“分 析”让 LLM 结合人物推荐目录。"
+            + "。双击行弹出内容详情，可修正消息内容、修改“涉及人物”并打消息标记；右击行可标记/取消废弃；点“分类分析”让 LLM 结合人物推荐目录。"
         )
+        self._remember_source(src)
         return True
 
     def _auto_load(self) -> None:
@@ -345,6 +407,32 @@ class ChatSorterApp(tk.Tk):
             return flag
         return core.is_noise_content(msg.content)
 
+    def _viewpoint_status_text(self, msg) -> str:
+        """首页合并状态列：观点是否提取，以及批判分析完成进度。"""
+        cached = self._msg_viewpoints.get(core.viewpoint_key(msg), "")
+        if not cached:
+            return "观点：未提取；批判分析：—"
+        viewpoints = core.split_viewpoints(cached)
+        total = len(viewpoints)
+        analyzed = sum(
+            1 for point in viewpoints
+            if core.viewpoint_analysis_key(msg, point) in self._msg_viewpoint_analyses
+        )
+        if analyzed == 0:
+            progress = "未分析"
+        elif analyzed == total:
+            progress = f"全部分析 {analyzed}/{total}"
+        else:
+            progress = f"部分分析 {analyzed}/{total}"
+        return f"观点：已提取；批判分析：{progress}"
+
+    def _refresh_viewpoint_status(self, row: str) -> None:
+        if not self.tree.exists(row):
+            return
+        values = list(self.tree.item(row, "values"))
+        values[5] = self._viewpoint_status_text(self.assignments[int(row)]["message"])
+        self.tree.item(row, values=values)
+
     def _populate_rows_initial(self) -> None:
         """把当前 assignments 全部填进表格：废弃/缓存命中直接定稿，其余待分析。"""
         # 清空旧行：被“隐藏废弃项”detach 的行不在 get_children 里，需按旧行号逐个清掉
@@ -361,13 +449,17 @@ class ChatSorterApp(tk.Tk):
                 preview = preview[:70] + "…"
             people_text = "、".join(msg.people)
             tags_text = "、".join(msg.tags)
+            viewpoint_status = self._viewpoint_status_text(msg)
             if item["discarded"]:
                 reason = (
                     "系统/附件消息，已废弃"
                     if core.is_noise_content(msg.content) and not self._msg_discarded.get(core.message_key(msg))
                     else "手动标为废弃"
                 )
-                values = (i + 1, msg.time_str, preview, people_text, tags_text, DISCARDED, reason)
+                values = (
+                    i + 1, msg.time_str, preview, people_text, tags_text,
+                    viewpoint_status, DISCARDED, reason,
+                )
                 tag = "noise"
             else:
                 hit = core.cache_lookup(self._cache, msg, self.cand_by_display)
@@ -378,24 +470,32 @@ class ChatSorterApp(tk.Tk):
                     cached_hits += 1
                     values = (
                         i + 1, msg.time_str, preview, people_text, tags_text,
+                        viewpoint_status,
                         core.display_rel(hit.candidate) if hit.candidate else UNCLASSIFIED,
                         hit.reason,
                     )
                     tag = () if hit.candidate else "unmatched"
                 else:
-                    values = (i + 1, msg.time_str, preview, people_text, tags_text, "未分析", "")
+                    values = (
+                        i + 1, msg.time_str, preview, people_text, tags_text,
+                        viewpoint_status, "未分析", "",
+                    )
                     tag = "pending"
             self.tree.insert("", "end", iid=str(i), values=values, tags=(tag,))
         self._apply_hide_discarded()  # “隐藏废弃项”开关状态立即生效
         return cached_hits
 
     def _save_cache_file(self) -> None:
-        """把分类缓存、人物名单、人物标注、消息标记、废弃标记与导出去重标记整体落盘（失败不打断界面）。"""
+        """把分类缓存、人物/标记/内容修正、废弃与导出去重标记整体落盘（失败不打断界面）。"""
         try:
             core.save_cache(
                 CACHE_PATH, self._cache,
-                people=self._custom_people, msg_people=self._msg_people,
-                msg_tags=self._msg_tags,
+                people=self._custom_people, custom_message_tags=self._custom_message_tags,
+                msg_people=self._msg_people, msg_tags=self._msg_tags,
+                msg_content_edits=self._msg_content_edits,
+                msg_viewpoints=self._msg_viewpoints,
+                msg_viewpoint_analyses=self._msg_viewpoint_analyses,
+                conversation_viewpoints=self._conversation_viewpoints,
                 msg_discarded=self._msg_discarded, msg_exported=self._msg_exported,
             )
         except OSError:
@@ -461,8 +561,8 @@ class ChatSorterApp(tk.Tk):
             item["discarded"] = True
             item["target"] = None  # 废弃行不写入
             self._msg_discarded[key] = True
-            values[5] = DISCARDED
-            values[6] = "手动标为废弃"
+            values[6] = DISCARDED
+            values[7] = "手动标为废弃"
             self.tree.item(iid, values=values, tags=("noise",))
             if self.hide_discarded_var.get():
                 self.tree.detach(iid)  # “隐藏废弃项”打开时立即隐藏
@@ -476,13 +576,13 @@ class ChatSorterApp(tk.Tk):
             if item["result"] is not None:
                 res = item["result"]
                 item["target"] = res.candidate
-                values[5] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
-                values[6] = res.reason
+                values[6] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
+                values[7] = res.reason
                 tags = self._tag_for_result(res)
             else:
                 item["target"] = None
-                values[5] = "未分析"
-                values[6] = ""
+                values[6] = "未分析"
+                values[7] = ""
                 tags = "pending"
             self.tree.item(iid, values=values, tags=(tags,))
             if iid not in self.tree.get_children(""):
@@ -525,6 +625,7 @@ class ChatSorterApp(tk.Tk):
             "base_url": self.base_var.get().strip(),
             "model": self.model_var.get().strip(),
             "api_key": api_key,
+            "unifuncs_api_key": self.unifuncs_key_var.get().strip(),
             "concurrency": max(1, min(8, int(self.conc_var.get() or 4))),
             "batch_size": max(5, min(50, int(self.batch_var.get() or 20))),
             "max_depth": depth,
@@ -537,7 +638,7 @@ class ChatSorterApp(tk.Tk):
         self._cancel_event = threading.Event()
         self._analysis_started = time.monotonic()
         # 运行中按钮变为“停止”，可随时中止剩余批次（已完成的结果仍然保留）
-        self.analyze_btn.configure(text="停 止", command=self._cancel_analysis)
+        self.analyze_btn.configure(text="停止分类", command=self._cancel_analysis)
         self.load_btn.configure(state="disabled")
         self.confirm_btn.configure(state="disabled")
         self.apply_btn.configure(state="disabled")
@@ -585,6 +686,124 @@ class ChatSorterApp(tk.Tk):
         except Exception as exc:
             self._queue.put(("error", str(exc)))
 
+    def _llm_config(self) -> dict:
+        return {
+            "base_url": self.base_var.get().strip(),
+            "api_key": self.key_var.get().strip(),
+            "model": self.model_var.get().strip(),
+            "unifuncs_api_key": self.unifuncs_key_var.get().strip(),
+        }
+
+    def _conversation_messages(self) -> list:
+        return [item["message"] for item in self.assignments if not item["discarded"]]
+
+    def _show_conversation_viewpoints(self) -> None:
+        if not self.assignments:
+            messagebox.showinfo("尚未加载", "请先加载会话消息。")
+            return
+        messages = self._conversation_messages()
+        if not messages:
+            messagebox.showinfo("没有可分析消息", "当前加载的消息均已废弃。")
+            return
+        if self._conversation_window is not None and self._conversation_window.is_alive():
+            self._conversation_window.set_progress("会话观点分析窗口已打开")
+            return
+        self._conversation_window = ConversationWebViewWindow(
+            self, self.src_var.get().strip(), messages
+        )
+
+    def _start_conversation_extract(
+        self, cfg: dict, key: str, token: object, messages: list, viewpoint_count: int
+    ) -> None:
+        def call_llm(llm_messages):
+            return core.openai_chat_call(
+                cfg["base_url"], cfg["api_key"], cfg["model"], llm_messages
+            )
+
+        def progress_cb(done, total, phase):
+            self._queue.put(("conversation_progress", f"{phase}（{done}/{total}）"))
+
+        def run():
+            try:
+                text = core.extract_conversation_viewpoints(
+                    self.src_var.get().strip(), messages, call_llm=call_llm,
+                    batch_size=max(1, min(100, int(self.batch_var.get() or 30))),
+                    viewpoint_count=viewpoint_count,
+                    progress_cb=progress_cb,
+                )
+            except Exception as exc:
+                self._queue.put(("viewpoint_error", token, key, str(exc)))
+            else:
+                self._queue.put(("viewpoint_done", token, key, text))
+
+        threading.Thread(target=run, args=(), daemon=True).start()
+
+    def _start_conversation_analysis(
+        self, cfg: dict, key: str, messages: list, viewpoint: str, token: object
+    ) -> None:
+        def call_llm(time_str, sender_display, content, llm_messages):
+            return core.openai_chat_call(
+                cfg["base_url"], cfg["api_key"], cfg["model"], llm_messages
+            )
+
+        def run():
+            try:
+                sources = core.unifuncs_web_search(viewpoint, cfg["unifuncs_api_key"])
+                report = core.critically_analyze_conversation_viewpoint(
+                    messages, viewpoint, sources, call_llm=call_llm
+                )
+                analysis = {
+                    "viewpoint": viewpoint, "report": report, "sources": sources,
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            except Exception as exc:
+                self._queue.put(("viewpoint_analysis_error", token, key, str(exc)))
+            else:
+                self._queue.put(("viewpoint_analysis_done", token, key, analysis))
+
+        threading.Thread(target=run, args=(), daemon=True).start()
+
+    def _extract_viewpoint_worker(self, cfg: dict, msg, token: object) -> None:
+        """后台提取观点；只更新缓存和消息队列，所有控件操作回到主线程。"""
+        key = core.viewpoint_key(msg)
+
+        def call_llm(time_str, sender_display, content, llm_messages):
+            return core.openai_chat_call(
+                cfg["base_url"], cfg["api_key"], cfg["model"], llm_messages
+            )
+
+        try:
+            viewpoint = core.extract_viewpoint(msg, call_llm=call_llm)
+        except Exception as exc:
+            self._queue.put(("viewpoint_error", token, key, str(exc)))
+        else:
+            self._queue.put(("viewpoint_done", token, key, viewpoint))
+
+    def _analyze_viewpoint_worker(self, cfg: dict, msg, viewpoint: str, token: object) -> None:
+        """后台搜索证据并生成批判性分析，结果通过主线程队列回传。"""
+        key = core.viewpoint_analysis_key(msg, viewpoint)
+
+        def call_llm(time_str, sender_display, content, llm_messages):
+            return core.openai_chat_call(
+                cfg["base_url"], cfg["api_key"], cfg["model"], llm_messages
+            )
+
+        try:
+            sources = core.unifuncs_web_search(viewpoint, cfg["unifuncs_api_key"])
+            report = core.critically_analyze_viewpoint(
+                msg, viewpoint, sources, call_llm=call_llm
+            )
+            analysis = {
+                "viewpoint": viewpoint,
+                "report": report,
+                "sources": sources,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            }
+        except Exception as exc:
+            self._queue.put(("viewpoint_analysis_error", token, key, str(exc)))
+        else:
+            self._queue.put(("viewpoint_analysis_done", token, key, analysis))
+
     def _poll_queue(self) -> None:
         try:
             while True:
@@ -592,8 +811,24 @@ class ChatSorterApp(tk.Tk):
                 kind = item[0]
                 if kind == "progress":
                     self._on_batch_progress(item[1], item[2], item[3], item[4])
+                elif kind == "conversation_progress":
+                    if self._conversation_window is not None and self._conversation_window.is_alive():
+                        self._conversation_window.set_progress(item[1])
                 elif kind == "done":
                     self._on_analysis_done(item[1])
+                elif kind in ("viewpoint_done", "viewpoint_error"):
+                    callback = self._viewpoint_callbacks.pop(item[1], None)
+                    if callback is not None:
+                        callback(item[2], item[3] if kind == "viewpoint_done" else None,
+                                 None if kind == "viewpoint_done" else item[3])
+                elif kind in ("viewpoint_analysis_done", "viewpoint_analysis_error"):
+                    callback = self._viewpoint_callbacks.pop(item[1], None)
+                    if callback is not None:
+                        callback(
+                            item[2],
+                            item[3] if kind == "viewpoint_analysis_done" else None,
+                            None if kind == "viewpoint_analysis_done" else item[3],
+                        )
                 else:
                     self._on_analysis_failed(item[1])
         except queue.Empty:
@@ -611,8 +846,8 @@ class ChatSorterApp(tk.Tk):
         item["result"] = res
         item["target"] = res.candidate
         values = list(self.tree.item(str(idx), "values"))
-        values[5] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
-        values[6] = res.reason
+        values[6] = core.display_rel(res.candidate) if res.candidate else UNCLASSIFIED
+        values[7] = res.reason
         self.tree.item(str(idx), values=values, tags=(self._tag_for_result(res),))
 
     def _on_batch_progress(self, done: int, total: int, failed: int, chunk) -> None:
@@ -631,7 +866,7 @@ class ChatSorterApp(tk.Tk):
 
     def _on_analysis_failed(self, error: str) -> None:
         self._cancel_event = None
-        self.analyze_btn.configure(text="分 析", command=self._start_analysis, state="normal")
+        self.analyze_btn.configure(text="分类分析", command=self._start_analysis, state="normal")
         self.load_btn.configure(state="normal")
         # 中途失败：尚未出结果的行标“分析中止”，已出结果的行保持原样
         for i, item in enumerate(self.assignments):
@@ -641,15 +876,15 @@ class ChatSorterApp(tk.Tk):
                 and not core.is_noise_content(item["message"].content)
             ):
                 values = list(self.tree.item(str(i), "values"))
-                values[5] = UNCLASSIFIED
-                values[6] = "分析中止"
+                values[6] = UNCLASSIFIED
+                values[7] = "分析中止"
                 self.tree.item(str(i), values=values, tags=("unmatched",))
         self.status_var.set("分析失败，请检查路径与 API 配置后重试。")
         messagebox.showerror("分析失败", error)
 
     def _on_analysis_done(self, results) -> None:
         self._cancel_event = None
-        self.analyze_btn.configure(text="分 析", command=self._start_analysis)
+        self.analyze_btn.configure(text="分类分析", command=self._start_analysis)
         self.load_btn.configure(state="normal")
         # 按消息键把结果映射回行（本次只送非废弃消息给 LLM，与行号不再一一对应）
         res_by_key = {core.message_key(r.message): r for r in results}
@@ -667,18 +902,18 @@ class ChatSorterApp(tk.Tk):
         self.status_var.set(
             core.summarize(results)
             + (f"  另有废弃 {discarded_cnt} 条（不分析、不写入）。" if discarded_cnt else "")
-            + "  双击“推荐目录”单元格改目录；双击其他位置弹出内容详情，窗口内可修改“涉及人物”并打消息标记（改完再分析会把新人物考虑进去）。"
+            + "  双击“推荐目录”单元格改目录；双击其他位置弹出内容详情，窗口内可修正消息内容、修改“涉及人物”并打消息标记（改完再分析会把新人物考虑进去）。"
         )
         self._refresh_confirm_label()
 
     def _on_tree_double_click(self, event) -> None:
-        """双击分发：#6“推荐目录”列行内改目录；其余任意位置弹出内容详情（窗口内可改人物、打标记）。"""
+        """双击分发：#7“推荐目录”列行内改目录；其余任意位置弹出内容详情（窗口内可改人物、打标记）。"""
         if self.tree.identify("region", event.x, event.y) != "cell":
             return
         row = self.tree.identify_row(event.y)
         if not row:
             return
-        if self.tree.identify_column(event.x) == "#6":
+        if self.tree.identify_column(event.x) == "#7":
             self._begin_dir_edit(row)
         else:
             self._show_detail(row)
@@ -735,17 +970,43 @@ class ChatSorterApp(tk.Tk):
         return [core.SELF_PERSON] + ranked
 
     def _build_people_selector(self, parent, msg) -> tuple:
-        """在 parent 内创建人物选择控件（全量点选 + 输入联想），返回 (selected_names, refill)。
+        """在 parent 内创建人物选择控件（画布内流式点选 + 输入联想），返回 (selected_names, refill)。
 
-        所有可选人物平铺为按钮，点击切换选中（“✓”前缀表示已选）；
+        人物按钮放在画布里按可用宽度自动换行（流式布局），数量多出高度时可纵向滚动，
+        任何长度的人名都不会溢出到右侧消息区；点击切换选中（“✓”前缀表示已选）。
         “我”始终排在第一位，允许只选“我”一个（保存时非空标注自动包含“我”）。
         输入框打字即时联想，回车或双击加入；输入全新名字回车即新增人物。
         selected_names() 返回当前已选人物集合；refill(select) 以新集合重建面板。
         """
         selected: set[str] = set(msg.people)
 
-        palette_frame = ttk.Frame(parent)
-        palette_frame.pack(fill="x")
+        # 画布承载人物按钮：流式换行防止横向溢出遮挡消息内容，纵向滚动防止撑爆标注区
+        canvas_host = ttk.Frame(parent)
+        canvas_host.pack(fill="both", expand=True)
+        canvas = tk.Canvas(canvas_host, borderwidth=0, highlightthickness=0)
+        vbar = ttk.Scrollbar(canvas_host, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        palette_frame = ttk.Frame(canvas)
+        canvas.create_window((0, 0), window=palette_frame, anchor="nw")
+
+        def sync_scrollregion(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def on_wheel(event) -> None:
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def bind_wheel(widget) -> None:
+            widget.bind("<MouseWheel>", on_wheel)
+            for child in widget.winfo_children():
+                bind_wheel(child)
+
+        palette_frame.bind("<Configure>", sync_scrollregion)
+        canvas.bind("<MouseWheel>", on_wheel)  # 画布空白区域也能滚轮滚动
+        # 画布宽度变化（窗口缩放/首次映射）时按新可用宽度重新排版
+        canvas.bind("<Configure>", lambda _e: rebuild_palette())
+
         ttk.Label(
             parent, text="点击人物名切换选中（✓ 为已选）；输入框联想回车加入；全新名字回车即新增"
         ).pack(anchor="w", pady=(4, 1))
@@ -778,13 +1039,26 @@ class ChatSorterApp(tk.Tk):
                 (set(self._people_choices()) | selected) - {core.SELF_PERSON},
                 key=lambda n: (-counts.get(n, 0), n),  # 引用次数多者靠前
             )
-            for i, name in enumerate(names):
-                row, col = divmod(i, 5)  # 每行最多 5 个，超出自动换行
+            # 流式布局：逐个量按钮实际宽度，放不下就换行，保证行宽不超出画布
+            avail = max(canvas.winfo_width() - 12, 200)  # 未映射时先用保守宽度，映射后会自动重排
+            row = col = 0
+            row_width = 0
+            for name in names:
                 mark = "✓ " if name in selected else ""
-                ttk.Button(
+                btn = ttk.Button(
                     palette_frame, text=f"{mark}{name}",
                     command=lambda n=name: toggle(n),
-                ).grid(row=row, column=col, sticky="w", padx=(0, 10), pady=2)
+                )
+                need = btn.winfo_reqwidth() + 10  # 按钮宽度 + 右侧间距
+                if col > 0 and row_width + need > avail:
+                    row += 1
+                    col = 0
+                    row_width = 0
+                btn.grid(row=row, column=col, sticky="w", padx=(0, 10), pady=2)
+                row_width += need
+                col += 1
+            sync_scrollregion()
+            bind_wheel(palette_frame)  # 新建的按钮也要能响应滚轮
 
         def toggle(name: str) -> None:
             if name in selected:
@@ -830,6 +1104,42 @@ class ChatSorterApp(tk.Tk):
         entry.focus_set()
         return selected_names, refill
 
+    def _commit_content(self, row: str, content: str) -> bool:
+        """保存语音识别纠错：更新消息内容/行、持久化修正，并让旧分类结果失效。
+
+        人物、标记、废弃状态都关联稳定 message_key，内容修正后仍然保留；
+        目录推荐基于旧内容，必须清空并重新分析。返回 False 表示内容为空未保存。
+        """
+        if not content.strip():
+            messagebox.showerror("消息内容不能为空", "请输入修正后的消息内容，或点“取 消”放弃修改。")
+            return False
+        item = self.assignments[int(row)]
+        msg = item["message"]
+        key = core.message_key(msg)
+        if not core.update_message_content(msg, content):
+            return True
+        if msg.original_content is not None and msg.content == msg.original_content:
+            self._msg_content_edits.pop(key, None)  # 改回原文：删掉纠错记录
+        else:
+            self._msg_content_edits[key] = msg.content
+        self._cache.pop(key, None)  # 旧内容对应的分类结果不可复用
+        item["result"] = None
+        item["target"] = None
+        preview = msg.content.replace("\\n", " ")
+        if len(preview) > 70:
+            preview = preview[:70] + "…"
+        values = list(self.tree.item(row, "values"))
+        values[2] = preview
+        values[5] = self._viewpoint_status_text(msg)
+        values[6] = "未分析"
+        values[7] = "内容已修正，请重新分析"
+        self.tree.item(row, values=values, tags=("pending",))
+        self._save_cache_file()
+        self.status_var.set(
+            f"第 {int(row) + 1} 条消息内容已修正并保存（人物/标记保留）；旧分类已失效，请重新“分类分析”。"
+        )
+        return True
+
     def _commit_people(self, row: str, people: list[str]) -> None:
         """把人物标注应用到消息、持久化缓存与表格行（由详情窗口“保存并关闭”调用）。"""
         item = self.assignments[int(row)]
@@ -842,7 +1152,7 @@ class ChatSorterApp(tk.Tk):
         self.tree.item(row, values=values)
         self.status_var.set(
             f"第 {int(row) + 1} 条消息已标注人物：{'、'.join(msg.people) or '无'}"
-            "（下次“分 析”会把这些人物考虑进去）"
+            "（下次“分类分析”会把这些人物考虑进去）"
         )
 
     def _commit_tags(self, row: str, tags: list[str]) -> None:
@@ -852,7 +1162,7 @@ class ChatSorterApp(tk.Tk):
         """
         item = self.assignments[int(row)]
         msg = item["message"]
-        msg.tags = core.normalize_tags(tags)
+        msg.tags = core.normalize_tags(tags, self._custom_message_tags)
         key = core.message_key(msg)
         if msg.tags:
             self._msg_tags[key] = list(msg.tags)
@@ -865,7 +1175,7 @@ class ChatSorterApp(tk.Tk):
         self.status_var.set(
             f"第 {int(row) + 1} 条消息已标注人物：{'、'.join(msg.people) or '无'}"
             f"；消息标记：{'、'.join(msg.tags) or '无'}"
-            "（下次“分 析”会把这些人物考虑进去）"
+            "（下次“分类分析”会把这些人物考虑进去）"
         )
 
     def _begin_dir_edit(self, row: str) -> None:
@@ -876,7 +1186,7 @@ class ChatSorterApp(tk.Tk):
             messagebox.showinfo("无候选目录", "尚未扫描到候选目录，请先点击“加 载”。")
             return
         self._end_dir_edit()  # 同一时间只保留一个编辑器
-        bbox = self.tree.bbox(row, column="#6")
+        bbox = self.tree.bbox(row, column="#7")
         if not bbox:
             return
         x, y, w, h = bbox
@@ -916,8 +1226,8 @@ class ChatSorterApp(tk.Tk):
             self._set_row_discard(int(row), row, False)  # 改回普通目录 = 取消废弃
         item["target"] = target
         values = list(self.tree.item(row, "values"))
-        values[5] = core.display_rel(target) if target else UNCLASSIFIED
-        values[6] = "手动指定" if target else ""
+        values[6] = core.display_rel(target) if target else UNCLASSIFIED
+        values[7] = "手动指定" if target else ""
         self.tree.item(row, values=values)
         if target:
             self.tree.item(row, tags=())
@@ -949,8 +1259,8 @@ class ChatSorterApp(tk.Tk):
                 self._set_row_discard(int(iid), iid, False)  # 改回普通目录 = 取消废弃
             item["target"] = target
             values = list(self.tree.item(iid, "values"))
-            values[5] = core.display_rel(target) if target else UNCLASSIFIED
-            values[6] = "手动指定" if target else ""
+            values[6] = core.display_rel(target) if target else UNCLASSIFIED
+            values[7] = "手动指定" if target else ""
             self.tree.item(iid, values=values)
             if target:
                 self.tree.item(iid, tags=())
@@ -1106,7 +1416,7 @@ class ChatSorterApp(tk.Tk):
         self._save_cache_file()
 
     def _show_detail(self, row: str) -> None:
-        """双击行：弹出该行内容文本（可选中复制），并可在窗口内修改“涉及人物”、打消息标记。"""
+        """双击行：弹出内容详情，可修改消息内容（语音识别纠错）、涉及人物与消息标记。"""
         if not self.assignments:
             messagebox.showinfo("未加载数据", "请先点击“加 载”展示消息。")
             return
@@ -1115,7 +1425,33 @@ class ChatSorterApp(tk.Tk):
         reason = item["result"].reason if item["result"] else ""
         win = tk.Toplevel(self)
         win.title(f"消息详情 - {msg.time_str}")
-        win.geometry("860x700")
+        win.geometry("960x720")
+
+        # 按钮行放窗口最上面：保存/取消不用拉到窗口底部就能点（save 内引用的
+        # selected_names/selected_tags 在下方创建，点击时早已就绪）
+        btn_row = ttk.Frame(win)
+        btn_row.pack(fill="x", padx=12, pady=(10, 6))
+
+        def save() -> None:
+            if self._cancel_event is not None:
+                self.status_var.set("分析进行中，请等本轮结束后再修改内容、人物或标记。")
+                return
+            if not self._commit_content(row, text.get("1.0", "end-1c")):
+                return
+            self._commit_people(row, sorted(selected_names()))
+            self._commit_tags(row, sorted(selected_tags))
+            if msg.original_content is not None and msg.content != msg.original_content:
+                self.status_var.set(
+                    f"第 {int(row) + 1} 条消息内容已修正并保存（人物/标记保留）；旧分类已失效，请重新“分类分析”。"
+                )
+            win.destroy()
+
+        save_btn = ttk.Button(btn_row, text="保存并关闭", command=save)
+        save_btn.pack(side="left", padx=4)
+        ttk.Button(btn_row, text="取 消", command=win.destroy).pack(side="left", padx=4)
+        if self._cancel_event is not None:
+            save_btn.configure(state="disabled")  # 分析中禁止修改人物与标记
+
         dir_text = (
             f"{DISCARDED}（已废弃：不分析、不写入）"
             if item["discarded"]
@@ -1128,27 +1464,44 @@ class ChatSorterApp(tk.Tk):
             f"当前消息标记: {tags_text}\n"
             f"LLM 理由: {reason}"
         )
-        ttk.Label(win, text=info, justify="left", padding=(12, 10, 12, 4)).pack(anchor="w")
+        # 左右两栏：左栏放详情信息与标注区，右栏放可编辑的消息内容
+        body = ttk.Frame(win)
+        body.pack(fill="both", expand=True, padx=12, pady=(4, 0))
+        left = ttk.Frame(body, width=420)
+        left.pack(side="left", fill="both")
+        left.pack_propagate(False)  # 固定左栏宽度，右栏消息区占满剩余空间
+        ttk.Label(
+            left, text=info, justify="left", wraplength=400, padding=(0, 0, 0, 8)
+        ).pack(anchor="w", fill="x")
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
 
         # 涉及人物：全量平铺点选 + 输入联想，保存后写回消息、缓存与表格行
-        people_frame = ttk.LabelFrame(win, text="涉及人物（点击切换选中，✓ 为已选）", padding=(8, 6))
-        people_frame.pack(fill="x", padx=12)
+        people_frame = ttk.LabelFrame(left, text="涉及人物（点击切换选中，✓ 为已选）", padding=(8, 6))
+        people_frame.pack(fill="both", expand=True)
         selected_names, _refill = self._build_people_selector(people_frame, msg)
 
-        # 消息标记：固定类型点选（✓ 为已选），与人物标注一起保存、一起写入目标文件
-        tags_frame = ttk.LabelFrame(win, text="消息标记（点击切换，✓ 为已选）", padding=(8, 6))
-        tags_frame.pack(fill="x", padx=12, pady=(6, 0))
+        # 消息标记：内置与自定义类别点选（✓ 为已选），与人物标注一起保存、一起写入目标文件
+        tags_frame = ttk.LabelFrame(left, text="消息标记（点击切换，✓ 为已选）", padding=(8, 6))
+        tags_frame.pack(fill="x", pady=(6, 0))
         selected_tags: set[str] = set(msg.tags)
+        tag_buttons_frame = ttk.Frame(tags_frame)
+        tag_buttons_frame.pack(fill="x")
+        tag_input_row = ttk.Frame(tags_frame)
+        tag_input_row.pack(fill="x", pady=(6, 0))
+        tag_entry = ttk.Entry(tag_input_row, width=18)
+        tag_entry.pack(side="left", fill="x", expand=True)
+        tag_error = tk.StringVar()
 
         def rebuild_tag_buttons() -> None:
-            for child in tags_frame.winfo_children():
+            for child in tag_buttons_frame.winfo_children():
                 child.destroy()
-            for col, tag in enumerate(core.MESSAGE_TAGS):
+            for col, tag in enumerate(core.message_tag_types(self._custom_message_tags)):
                 mark = "✓ " if tag in selected_tags else ""
                 ttk.Button(
-                    tags_frame, text=f"{mark}{tag}",
+                    tag_buttons_frame, text=f"{mark}{tag}",
                     command=lambda t=tag: toggle_tag(t),
-                ).grid(row=0, column=col, sticky="w", padx=(0, 10))
+                ).grid(row=col // 3, column=col % 3, sticky="w", padx=(0, 8), pady=(0, 4))
 
         def toggle_tag(tag: str) -> None:
             if tag in selected_tags:
@@ -1157,28 +1510,270 @@ class ChatSorterApp(tk.Tk):
                 selected_tags.add(tag)
             rebuild_tag_buttons()
 
+        def add_custom_tag() -> None:
+            tag = tag_entry.get().strip()
+            if not tag:
+                tag_error.set("请输入类别名称。")
+                return
+            if tag in core.message_tag_types(self._custom_message_tags):
+                tag_error.set("该类别已存在。")
+                return
+            normalized = core.normalize_custom_message_tags([tag])
+            if not normalized or normalized[0] != tag:
+                tag_error.set("类别名不能超过 20 字，且不能包含换行、括号或标点分隔符。")
+                return
+            self._custom_message_tags.append(tag)
+            selected_tags.add(tag)
+            self._save_cache_file()
+            tag_entry.delete(0, "end")
+            tag_error.set("")
+            rebuild_tag_buttons()
+            tag_entry.focus_set()
+
+        ttk.Button(tag_input_row, text="添加", command=add_custom_tag).pack(side="left", padx=(6, 0))
+        ttk.Label(tags_frame, textvariable=tag_error, foreground="#b00020", wraplength=380).pack(
+            anchor="w", fill="x", pady=(4, 0)
+        )
+        tag_entry.bind("<Return>", lambda _event: add_custom_tag())
         rebuild_tag_buttons()
 
-        btn_row = ttk.Frame(win)
-        btn_row.pack(fill="x", padx=12, pady=(8, 0))
+        # 消息内容：可编辑文本放在右栏，用于修正语音识别错别字；保存时同步到消息行
+        ttk.Label(right, text="消息内容（可直接编辑修正错别字）", padding=(0, 0, 0, 4)).pack(anchor="w")
+        text = scrolledtext.ScrolledText(right, wrap="word")
+        text.frame.pack(fill="both", expand=True, pady=(0, 6))
 
-        def save() -> None:
-            if self._cancel_event is not None:
-                self.status_var.set("分析进行中，请等本轮结束后再修改人物或标记。")
+        # 核心观点：手动提取；每个观点独立调用 U深搜搜索证据并生成批判性分析。
+        viewpoint_frame = ttk.LabelFrame(right, text="核心观点", padding=(8, 6))
+        viewpoint_frame.pack(fill="x", pady=(6, 0))
+        viewpoint_header = ttk.Frame(viewpoint_frame)
+        viewpoint_header.pack(fill="x", pady=(0, 4))
+        viewpoint_header.columnconfigure(0, weight=1)
+        viewpoint_status = tk.StringVar(value="尚未提取观点。")
+        ttk.Label(
+            viewpoint_header, textvariable=viewpoint_status,
+            wraplength=330, foreground="#666666",
+        ).grid(row=0, column=0, sticky="w")
+        extract_btn = ttk.Button(viewpoint_header, text="提取观点")
+        extract_btn.grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+        canvas_container = ttk.Frame(viewpoint_frame)
+        canvas_container.pack(fill="both", expand=True)
+        viewpoint_canvas = tk.Canvas(canvas_container, height=220, highlightthickness=0)
+        viewpoint_scroll = ttk.Scrollbar(
+            canvas_container, orient="vertical", command=viewpoint_canvas.yview
+        )
+        viewpoint_canvas.configure(yscrollcommand=viewpoint_scroll.set)
+        viewpoint_scroll.pack(side="right", fill="y")
+        viewpoint_canvas.pack(side="left", fill="both", expand=True)
+        viewpoint_list = ttk.Frame(viewpoint_canvas)
+        viewpoint_window = viewpoint_canvas.create_window(
+            (0, 0), window=viewpoint_list, anchor="nw"
+        )
+        viewpoint_list.bind(
+            "<Configure>",
+            lambda _e: viewpoint_canvas.configure(scrollregion=viewpoint_canvas.bbox("all")),
+        )
+        viewpoint_canvas.bind(
+            "<Configure>",
+            lambda e: viewpoint_canvas.itemconfigure(viewpoint_window, width=e.width),
+        )
+        analysis_buttons: list[ttk.Button] = []
+
+        def show_analysis(holder, analysis: dict) -> None:
+            for child in holder.winfo_children():
+                child.destroy()
+            report_box = scrolledtext.ScrolledText(
+                holder, wrap="word", height=7, state="disabled"
+            )
+            report_box.pack(fill="both", expand=True, pady=(4, 0))
+            report_box.configure(state="normal")
+            report_box.insert("1.0", str(analysis.get("report") or ""))
+            report_box.configure(state="disabled")
+            sources = analysis.get("sources") or []
+            if sources:
+                ttk.Label(holder, text="参考来源：", padding=(4, 2, 0, 0)).pack(anchor="w")
+                for index, source in enumerate(sources, start=1):
+                    title = str(source.get("title") or source.get("url") or "未命名来源")
+                    site = str(source.get("site_name") or "")
+                    label = ttk.Label(
+                        holder, text=f"{index}. {title}" + (f" — {site}" if site else ""),
+                        foreground="#0563c1", cursor="hand2", wraplength=420,
+                    )
+                    label.pack(anchor="w")
+                    url = str(source.get("url") or "")
+                    if url:
+                        label.bind("<Button-1>", lambda _e, target=url: webbrowser.open(target))
+
+        def set_analysis_busy(busy: bool) -> None:
+            state = "disabled" if busy else "normal"
+            extract_btn.configure(state=state)
+            save_btn.configure(state=state)
+            text.configure(state=state)
+            for button in analysis_buttons:
+                button.configure(state=state)
+
+        def render_viewpoints() -> None:
+            for child in viewpoint_list.winfo_children():
+                child.destroy()
+            analysis_buttons.clear()
+            cached = self._msg_viewpoints.get(core.viewpoint_key(msg), "")
+            if not cached:
+                ttk.Label(
+                    viewpoint_list,
+                    text="尚未提取观点。点击“提取观点”让 LLM 概括这条消息。",
+                    foreground="#666666", wraplength=420,
+                ).pack(anchor="w", padx=4, pady=4)
                 return
-            self._commit_people(row, sorted(selected_names()))
-            self._commit_tags(row, sorted(selected_tags))
-            win.destroy()
+            for index, point in enumerate(core.split_viewpoints(cached), start=1):
+                card = ttk.Frame(viewpoint_list)
+                card.pack(fill="x", padx=2, pady=4)
+                card_header = ttk.Frame(card)
+                card_header.pack(fill="x")
+                card_header.columnconfigure(0, weight=1)
+                ttk.Label(
+                    card_header, text=f"{index}. {point}", wraplength=350,
+                ).grid(row=0, column=0, sticky="w")
+                key = core.viewpoint_analysis_key(msg, point)
+                cached_analysis = self._msg_viewpoint_analyses.get(key)
+                button = ttk.Button(
+                    card_header,
+                    text="重新分析" if cached_analysis else "U深搜批判分析",
+                )
+                button.grid(row=0, column=1, sticky="e", padx=(8, 0))
+                analysis_buttons.append(button)
+                status_var = tk.StringVar(value="")
+                ttk.Label(
+                    card, textvariable=status_var, foreground="#666666", wraplength=420,
+                ).pack(anchor="w", pady=(2, 0))
+                result_holder = ttk.Frame(card)
+                result_holder.pack(fill="both", expand=True)
+                if cached_analysis:
+                    show_analysis(result_holder, cached_analysis)
+                    status_var.set(
+                        "已显示上次分析"
+                        + (f"（{cached_analysis['created_at']}）" if cached_analysis.get("created_at") else "")
+                        + "。"
+                    )
+                button.configure(
+                    command=lambda p=point, b=button, s=status_var, h=result_holder: analyze_viewpoint(p, b, s, h)
+                )
 
-        save_btn = ttk.Button(btn_row, text="保存并关闭", command=save)
-        save_btn.pack(side="left", padx=4)
-        ttk.Button(btn_row, text="取 消", command=win.destroy).pack(side="left", padx=4)
-        if self._cancel_event is not None:
-            save_btn.configure(state="disabled")  # 分析中禁止修改人物与标记
+        def analyze_viewpoint(
+            point: str, button: ttk.Button, status_var: tk.StringVar, result_holder
+        ) -> None:
+            if self._cancel_event is not None:
+                self.status_var.set("分析进行中，请等本轮结束后再做 U深搜分析。")
+                return
+            llm_key = self.key_var.get().strip()
+            unifuncs_key = self.unifuncs_key_var.get().strip()
+            if not llm_key:
+                messagebox.showerror("缺少 API 密钥", "请先填写 LLM API 密钥（OpenAI 兼容服务）。")
+                return
+            if not unifuncs_key:
+                messagebox.showerror("缺少 U深搜密钥", "请在主窗口填写 U深搜 API 密钥。")
+                return
+            # 观点基于打开时的消息内容；如果用户已编辑内容，先保存并要求重新提取观点。
+            if not self._commit_content(row, text.get("1.0", "end-1c")):
+                return
+            if not self._msg_viewpoints.get(core.viewpoint_key(msg)):
+                render_viewpoints()
+                viewpoint_status.set("消息内容已变化，请先重新提取观点后再分析。")
+                return
+            cfg = {
+                "base_url": self.base_var.get().strip(),
+                "model": self.model_var.get().strip(),
+                "api_key": llm_key,
+                "unifuncs_api_key": unifuncs_key,
+            }
+            saved_cfg = load_llm_config()
+            saved_cfg["unifuncs_api_key"] = unifuncs_key
+            save_llm_config(saved_cfg)
+            token = object()
 
-        text = scrolledtext.ScrolledText(win, wrap="word")
-        text.pack(fill="both", expand=True, padx=12, pady=(6, 10))
+            def on_result(key: str, result, error: str | None) -> None:
+                if error is None:
+                    assert isinstance(result, dict)
+                    self._msg_viewpoint_analyses[key] = result
+                    self._save_cache_file()
+                if not win.winfo_exists():
+                    return
+                set_analysis_busy(False)
+                if error is not None:
+                    status_var.set(f"分析失败：{error}")
+                    button.configure(
+                        text="重新分析" if self._msg_viewpoint_analyses.get(key) else "U深搜批判分析"
+                    )
+                    return
+                self._refresh_viewpoint_status(row)
+                show_analysis(result_holder, result)
+                status_var.set("分析完成并已保存，下次打开会自动显示。")
+                button.configure(text="重新分析")
+
+            self._viewpoint_callbacks[token] = on_result
+            set_analysis_busy(True)
+            button.configure(text="正在分析…")
+            status_var.set("正在搜索证据并生成批判性分析…")
+            threading.Thread(
+                target=self._analyze_viewpoint_worker,
+                args=(cfg, msg, point, token), daemon=True,
+            ).start()
+
+        cached_viewpoint = self._msg_viewpoints.get(core.viewpoint_key(msg), "")
+        if cached_viewpoint:
+            viewpoint_status.set("已显示上次提取的观点。")
+            extract_btn.configure(text="重新提取观点")
+        render_viewpoints()
+
+        text.pack(fill="both", expand=True)
         text.insert("1.0", msg.content.replace("\\n", "\n"))
+
+        def extract_viewpoint() -> None:
+            if self._cancel_event is not None:
+                self.status_var.set("分析进行中，请等本轮结束后再提取观点。")
+                return
+            api_key = self.key_var.get().strip()
+            if not api_key:
+                messagebox.showerror("缺少 API 密钥", "请先填写 LLM API 密钥（OpenAI 兼容服务）。")
+                return
+            # 以编辑框中的当前内容为准；纠错先保存，观点缓存键也随之更新。
+            if not self._commit_content(row, text.get("1.0", "end-1c")):
+                return
+            cfg = {
+                "base_url": self.base_var.get().strip(),
+                "model": self.model_var.get().strip(),
+                "api_key": api_key,
+            }
+            token = object()
+
+            def on_result(key: str, result: str | None, error: str | None) -> None:
+                if error is None:
+                    assert result is not None
+                    self._msg_viewpoints[key] = result
+                    self._save_cache_file()
+                if not win.winfo_exists():
+                    return
+                set_analysis_busy(False)
+                if error is not None:
+                    viewpoint_status.set(f"提取失败：{error}")
+                    extract_btn.configure(
+                        text="重新提取观点" if self._msg_viewpoints.get(key) else "提取观点"
+                    )
+                    return
+                self._refresh_viewpoint_status(row)
+                render_viewpoints()
+                viewpoint_status.set("观点已提取并保存，下次打开会自动显示。")
+                extract_btn.configure(text="重新提取观点")
+
+            self._viewpoint_callbacks[token] = on_result
+            set_analysis_busy(True)
+            extract_btn.configure(text="正在提取…")
+            viewpoint_status.set("正在提取观点，请稍候…")
+            threading.Thread(
+                target=self._extract_viewpoint_worker,
+                args=(cfg, msg, token), daemon=True,
+            ).start()
+
+        extract_btn.configure(command=extract_viewpoint)
 
         def copy_selection() -> None:
             sel = text.tag_ranges("sel")
@@ -1192,21 +1787,7 @@ class ChatSorterApp(tk.Tk):
             self.clipboard_append(text.get("1.0", "end-1c"))
             self.status_var.set("消息内容已复制到剪贴板。")
 
-        def _readonly_keys(event) -> str | None:
-            # 只读但可复制：Ctrl+A 放行给默认全选，Ctrl+C 复制选中内容，
-            # 其余按键（输入、粘贴、剪切、撤销）一律拦截，内容不可被修改
-            if event.state & 0x4 and event.keysym.lower() == "a":
-                return None
-            if event.state & 0x4 and event.keysym.lower() == "c":
-                copy_selection()
-                return "break"
-            return "break"
-
-        # Windows 下 Ctrl+V 等还会以 <<Paste>> 虚拟事件派发（<Key> 拦不到），
-        # 编辑类虚拟事件单独绑定拦截；复制走 Ctrl+C 处理与右键菜单
-        for virt in ("<<Paste>>", "<<Cut>>", "<<Undo>>", "<<Redo>>"):
-            text.bind(virt, lambda _e: "break")
-        text.bind("<Key>", _readonly_keys)
+        # Text 默认支持编辑、Ctrl+C/Ctrl+V；右键菜单保留全选/复制能力
         text.focus_set()
 
         # 右键菜单：全选 / 复制选中 / 复制全部
@@ -1216,6 +1797,7 @@ class ChatSorterApp(tk.Tk):
         menu.add_command(label="复制全部内容", command=copy_all)
         text.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
+        # “复制全部内容”并入顶部按钮行
         ttk.Button(btn_row, text="复制全部内容", command=copy_all).pack(
             side="left", padx=4, before=save_btn
         )

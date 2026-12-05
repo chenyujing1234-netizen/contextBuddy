@@ -45,6 +45,7 @@ dependencies = [
     "tokenizers==0.23.1",
     "sqlite-vec==0.1.9",
     "deepagents==0.7.13",
+    "pywebview>=6.2.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
