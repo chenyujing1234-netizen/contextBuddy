@@ -7,10 +7,10 @@
   "assetName": "WeChatDataAnalysis-2.10.0-Setup.exe",
   "assetSha256": "09a63a082503f7b1c194022ac3635885d7de737e7b422f096e1dfbc5e18a2c7d",
   "buildId": "wcda-39523784335-3-windows-native",
-  "expiresAtUnix": 1796434039,
+  "expiresAtUnix": 1800541808,
   "nativeFiles": {
     "wechatdb_client.dll": "815b274b3fb540def1bd4bf93967f1c7a2f03d1426177af3fbf4edbf0f008299",
     "wechatdb_broker.exe": "13f0db8adffb692da0d340a93def3ccf360e1729f96931d6e327dbbb33681d42",
-    "wechatdb_native_build.json": "129acf607225bf2de62bba26e5ec139a200b7f73272fee1cf5581d17ab15d4b5"
+    "wechatdb_native_build.json": "476bed6e83e7778ff7d9a9def5984738c5e8a453b140434ceb57067b99e5682e"
   }
 }
